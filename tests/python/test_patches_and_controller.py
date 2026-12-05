@@ -105,11 +105,12 @@ def test_runtime_patches_keep_upstream_clean_and_wire_playcover_controller(tmp_p
         )
         assert (TOUCH_PHASE_BEGAN, expected_tx, expected_ty) in maatools_srv.touches
 
-        # 6. 任务停止事件应自动调用 bridge.end() 释放按键并断开独占连接
+        # 6. 验证 unlisten_all_event 不会因监听回调缺少 __self__ 报错，且停止事件正常释放连接
         from one_dragon.base.operation.application.application_run_context import (
             ApplicationRunContextStateEventEnum,
         )
 
+        ctx.run_context.event_bus.unlisten_all_event(object())
         ctx.run_context.event_bus.dispatch_event(ApplicationRunContextStateEventEnum.STOP, None)
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline and (

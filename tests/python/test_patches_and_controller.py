@@ -119,17 +119,17 @@ def test_runtime_patches_keep_upstream_clean_and_wire_playcover_controller(tmp_p
         assert any(c.get("op") == "end" for c in bridge_srv.commands)
         assert ctrl.bridge.connected is False
 
-        # 7. 启动器版本应自动跟随官方正式发布版 tag，不再提示下载 Windows .exe 启动器
+        # 7. 启动器版本应显示当前 mac 版本，并彻底屏蔽 Windows .exe 启动器更新提示
         from one_dragon.utils import app_utils
 
-        ctx.git_service.get_latest_tag = lambda: ("v9.8.7", "v9.9.0-beta.1")
+        from zzz_mac import __version__ as mac_ver
+
+        expected_ver = f"mac-{mac_ver}"
         ctx.update_service._launcher_version_cache.clear()
         info = ctx.update_service.get_launcher_version_info("launcher")
-        assert info == ("v9.8.7", "v9.8.7", "v9.9.0-beta.1")
-        assert app_utils.get_launcher_version() == "v9.8.7"
+        assert info == (expected_ver, expected_ver, expected_ver)
+        assert app_utils.get_launcher_version() == expected_ver
         assert ctx.update_service.is_launcher_update_available() is False
-        reloaded_cfg = MacBridgeConfig.load(tmp_path / "mac_bridge.yml")
-        assert reloaded_cfg.launcher_version == "v9.8.7"
 
         # 8. 上游仓库在整套导入与运行期间保持一字节未改
         st = inspect_upstream(_upstream_dir())

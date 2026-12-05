@@ -360,9 +360,11 @@ def _cmd_launch(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
 
     import traceback
 
-    from PySide6.QtCore import Qt
+    from one_dragon.base.config.custom_config import UILanguageEnum
+    from one_dragon.utils import i18_utils
+    from PySide6.QtCore import QLocale, Qt
     from PySide6.QtWidgets import QApplication
-    from qfluentwidgets import Theme, setTheme
+    from qfluentwidgets import FluentTranslator, Theme, setTheme
     from zzz_od.context.zzz_context import ZContext
     from zzz_od.gui.app import AppWindow, CtxInitRunner, _init_error
 
@@ -378,6 +380,18 @@ def _cmd_launch(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
         app.setAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings)
 
         ctx = ZContext()
+        if ctx.custom_config.ui_language == UILanguageEnum.AUTO.value.value:
+            i18_utils.detect_and_set_default_language()
+        else:
+            i18_utils.update_default_lang(ctx.custom_config.ui_language)
+
+        translator = None
+        if i18_utils.get_default_lang() == "zh":
+            translator = FluentTranslator(
+                QLocale(QLocale.Language.Chinese, QLocale.Country.China)
+            )
+            app.installTranslator(translator)
+
         setTheme(Theme[ctx.custom_config.theme.upper()])
 
         window = AppWindow(ctx)

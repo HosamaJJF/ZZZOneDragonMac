@@ -40,7 +40,7 @@ ctest --test-dir build --output-on-failure
 
 1. 完全退出《绝区零》，在社区版 PlayCover 中打开绝区零 **设置**：
    - **画面 / 分辨率**：选择 **可调整大小（Resizable）**，比例选择 **16:9**（避免固定分辨率导致画面比窗口大或小）。
-   - **杂项**：开启 **MaaTools**（记下端口，默认如 `1717`），添加 `build/libZZZPlayCoverBridge.dylib` 为自定义插件。
+   - **杂项**：开启 **MaaTools**（记下端口，默认如 `1717`），并运行 `uv run zzz-mac install-plugin`（或在 PlayCover 杂项中手动添加 `build/libZZZPlayCoverBridge.dylib` 为自定义插件）。
    - **键位映射**：建议关闭“启用键盘映射布局”，避免拦截输入。
 2. 启动游戏，进入游戏内 **设置 → 输入**，将 UI 布局切换为 **手柄**（插件就绪后会向游戏注册虚拟手柄）。
 

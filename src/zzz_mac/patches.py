@@ -270,31 +270,37 @@ def _patch_context_controller(mac_config: MacBridgeConfig) -> None:
 
     ZPlayCoverController = create_playcover_controller_class()
 
-    def _bind_run_lifecycle(ctx: ZContext) -> None:
-        if getattr(ctx, "_zzz_mac_lifecycle_bound", False):
-            return
-        bus = ctx.run_context.event_bus
+    class _RunLifecycleListener:
+        """以绑定方法注册到上游 ContextEventBus，兼容 unlisten_all_event 的 __self__ 检查。"""
 
-        def _on_pause(_event) -> None:
-            ctrl = getattr(ctx, "controller", None)
+        def __init__(self, ctx: ZContext) -> None:
+            self._ctx = ctx
+
+        def on_pause(self, _event) -> None:
+            ctrl = getattr(self._ctx, "controller", None)
             if ctrl is not None and hasattr(ctrl, "on_run_pause"):
                 ctrl.on_run_pause()
 
-        def _on_resume(_event) -> None:
-            ctrl = getattr(ctx, "controller", None)
+        def on_resume(self, _event) -> None:
+            ctrl = getattr(self._ctx, "controller", None)
             if ctrl is not None and hasattr(ctrl, "on_run_resume"):
                 ctrl.on_run_resume()
 
-        def _on_stop(_event) -> None:
-            ctrl = getattr(ctx, "controller", None)
+        def on_stop(self, _event) -> None:
+            ctrl = getattr(self._ctx, "controller", None)
             if ctrl is not None and hasattr(ctrl, "on_run_stop"):
                 ctrl.on_run_stop()
 
-        bus.listen_event(ApplicationRunContextStateEventEnum.PAUSE, _on_pause)
-        bus.listen_event(ApplicationRunContextStateEventEnum.RESUME, _on_resume)
-        bus.listen_event(ApplicationRunContextStateEventEnum.STOP, _on_stop)
-        bus.listen_event(ApplicationRunContextStateEventEnum.FINISHED, _on_stop)
-        ctx._zzz_mac_lifecycle_bound = True  # type: ignore[attr-defined]
+    def _bind_run_lifecycle(ctx: ZContext) -> None:
+        if getattr(ctx, "_zzz_mac_lifecycle_listener", None) is not None:
+            return
+        listener = _RunLifecycleListener(ctx)
+        bus = ctx.run_context.event_bus
+        bus.listen_event(ApplicationRunContextStateEventEnum.PAUSE, listener.on_pause)
+        bus.listen_event(ApplicationRunContextStateEventEnum.RESUME, listener.on_resume)
+        bus.listen_event(ApplicationRunContextStateEventEnum.STOP, listener.on_stop)
+        bus.listen_event(ApplicationRunContextStateEventEnum.FINISHED, listener.on_stop)
+        ctx._zzz_mac_lifecycle_listener = listener  # type: ignore[attr-defined]
 
     def mac_init_controller(self) -> None:
         if self.controller is not None:

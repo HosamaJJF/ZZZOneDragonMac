@@ -308,6 +308,27 @@ def _patch_onnx_providers(mac_config: MacBridgeConfig) -> None:
         inference_engine.build_providers = mac_build_providers
 
 
+def _patch_process_audio_capture() -> None:
+    """将上游 Windows WASAPI 进程录音替换为 macOS CoreAudio Process Tap 实现。"""
+    import one_dragon.utils as od_utils
+    from zzz_od.auto_battle.auto_battle_dodge_context import AudioRecorder
+
+    from zzz_mac import macos_audio_capture
+
+    sys.modules["one_dragon.utils.process_audio_capture"] = macos_audio_capture
+    od_utils.process_audio_capture = macos_audio_capture  # type: ignore[attr-defined]
+
+    def mac_record_device_loop(self) -> None:
+        detail = macos_audio_capture.get_last_audio_error()
+        suffix = f"（{detail}）" if detail else ""
+        raise RuntimeError(
+            "macOS 按进程音频捕获不可用，请确认已构建 libZZZAudioTap.dylib、游戏已开启声音，"
+            f"并在 系统设置 → 隐私与安全性 → 录屏与系统录音 中允许「仅系统音频录制」{suffix}"
+        )
+
+    AudioRecorder._record_device_loop = mac_record_device_loop  # type: ignore[method-assign]
+
+
 def _patch_enter_game(mac_config: MacBridgeConfig) -> None:
     from zzz_od.operation.enter_game import auto_hdr, open_game
 
@@ -666,6 +687,7 @@ def apply_runtime_patches(
     _patch_vgamepad_flag()
     _patch_button_listener(cfg)
     _patch_onnx_providers(cfg)
+    _patch_process_audio_capture()
     _patch_enter_game(cfg)
     _patch_context_controller(cfg)
 

@@ -148,6 +148,16 @@ def _cmd_doctor(_args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
     dylib_status = _path_status(cfg.dylib_build_path, expect_dir=False)
     print(f"[{dylib_status}] 本地插件产物: {cfg.dylib_build_path}")
 
+    from zzz_mac.macos_audio_capture import (
+        get_audio_tap_dylib_path,
+        is_process_audio_capture_supported,
+    )
+
+    audio_dylib = get_audio_tap_dylib_path()
+    audio_status = _path_status(audio_dylib, expect_dir=False)
+    audio_note = " (CoreAudio Process Tap 就绪)" if is_process_audio_capture_supported() else ""
+    print(f"[{audio_status}] 进程音频捕获库: {audio_dylib}{audio_note}")
+
     user_plugin = (
         PLAYCOVER_CONTAINER
         / "PlayTools"
@@ -322,6 +332,60 @@ def _cmd_probe_desktop(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
         bridge.close()
 
 
+def _cmd_probe_audio(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
+    import numpy as np
+
+    from zzz_mac.macos_audio_capture import (
+        ProcessAudioCapture,
+        ProcessAudioCaptureError,
+        find_game_process_pid,
+        is_process_audio_capture_supported,
+    )
+
+    if not is_process_audio_capture_supported():
+        print("当前环境不支持 macOS CoreAudio Process Tap（需 macOS 14.2+ 并编译 libZZZAudioTap.dylib）", file=sys.stderr)
+        return 1
+
+    pid = args.pid if args.pid > 0 else None
+    if pid is None:
+        try:
+            ep = BridgeClient(cfg.endpoint_path).read_endpoint()
+            pid = int(ep.get("pid", 0)) or None
+        except Exception:
+            pid = None
+    if pid is None:
+        pid = find_game_process_pid()
+    if pid is None:
+        print("未找到运行中的绝区零进程，请先启动游戏或通过 --pid 指定目标 PID", file=sys.stderr)
+        return 1
+
+    print(f"尝试按进程捕获音频: pid={pid}, target={args.sample_rate}Hz/2ch, 时长={args.duration:.1f}s")
+    try:
+        with ProcessAudioCapture(pid, args.sample_rate, 2) as cap:
+            print(f"CoreAudio Tap 已连接: source={cap.source_sample_rate}Hz/{cap.source_channels}ch")
+            deadline = time.monotonic() + max(0.5, float(args.duration))
+            total_frames = 0
+            sum_sq = 0.0
+            peak = 0.0
+            while time.monotonic() < deadline:
+                chunk = cap.read(timeout_ms=100)
+                if chunk.shape[0] > 0:
+                    mono = chunk.mean(axis=1, dtype=np.float64)
+                    total_frames += int(mono.shape[0])
+                    sum_sq += float(np.dot(mono, mono))
+                    peak = max(peak, float(np.max(np.abs(mono))))
+            rms = float(np.sqrt(sum_sq / total_frames)) if total_frames > 0 else 0.0
+            print(f"采集完成: frames={total_frames}, rms={rms:.5f}, peak={peak:.5f}")
+            if total_frames == 0 or peak < 1e-6:
+                print(
+                    "提示: 当前采集为静音。若游戏正有声音，请在 系统设置 → 隐私与安全性 → 录屏与系统录音 中为当前终端开启「仅系统音频录制」后重试。"
+                )
+            return 0
+    except ProcessAudioCaptureError as exc:
+        print(f"进程音频捕获失败: {exc}", file=sys.stderr)
+        return 1
+
+
 def _cmd_poc_capture(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
     import cv2
 
@@ -442,6 +506,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_desk.add_argument("--scroll", type=float, default=0.0, help="后台测试滚轮 Y 增量（负值向下）")
     p_desk.add_argument("--duration", type=float, default=0.08, help="按键/点击按住时长（秒）")
 
+    p_audio = sub.add_parser("probe-audio", help="探测 macOS CoreAudio 单进程音频捕获（声音闪避用）")
+    p_audio.add_argument("--pid", type=int, default=0, help="指定进程 PID（默认自动定位绝区零）")
+    p_audio.add_argument("--duration", type=float, default=2.0, help="采样测试时长（秒，默认 2.0）")
+    p_audio.add_argument("--sample-rate", type=int, default=32000, help="目标采样率（默认 32000）")
+
     p_cap = sub.add_parser("poc-capture", help="测试 MaaTools 截图帧率、分辨率与可选保存")
     p_cap.add_argument("--address", default="", help="覆盖 MaaTools 地址，如 127.0.0.1:1717")
     p_cap.add_argument("--frames", type=int, default=5, help="连续抓图帧数")
@@ -465,6 +534,7 @@ def main(argv: list[str] | None = None) -> int:
         "align-window": _cmd_align_window,
         "probe-gamepad": _cmd_probe_gamepad,
         "probe-desktop": _cmd_probe_desktop,
+        "probe-audio": _cmd_probe_audio,
         "poc-capture": _cmd_poc_capture,
         "launch": _cmd_launch,
     }

@@ -174,6 +174,36 @@ add_custom_command(TARGET ZZZPlayCoverBridge POST_BUILD
     VERBATIM
 )
 
+# macOS 宿主机 CoreAudio Process Tap 原生音频捕获库（供 Python 声音闪避检测使用）
+add_library(ZZZAudioTap SHARED
+    plugin/audio/AudioTap.mm
+)
+target_include_directories(ZZZAudioTap PRIVATE plugin/audio)
+target_compile_features(ZZZAudioTap PRIVATE cxx_std_20)
+target_compile_options(ZZZAudioTap PRIVATE
+    -arch arm64
+    -mmacosx-version-min=14.2
+    -isysroot "${ZZZ_SDK}"
+    -fobjc-arc
+    -Wall -Wextra -Werror
+)
+target_link_options(ZZZAudioTap PRIVATE
+    -arch arm64
+    -mmacosx-version-min=14.2
+    -isysroot "${ZZZ_SDK}"
+    "SHELL:-framework Foundation"
+    "SHELL:-framework CoreAudio"
+    "SHELL:-framework AudioToolbox"
+)
+set_target_properties(ZZZAudioTap PROPERTIES
+    OSX_ARCHITECTURES arm64
+    INSTALL_NAME_DIR "@rpath"
+)
+add_custom_command(TARGET ZZZAudioTap POST_BUILD
+    COMMAND /usr/bin/codesign --force --sign - "$<TARGET_FILE:ZZZAudioTap>"
+    VERBATIM
+)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(gamepad_state_test
@@ -243,4 +273,30 @@ if(BUILD_TESTING)
     add_dependencies(plugin_dlopen_test ZZZPlayCoverBridge)
     add_test(NAME plugin_dlopen COMMAND plugin_dlopen_test "$<TARGET_FILE:ZZZPlayCoverBridge>")
     set_tests_properties(plugin_dlopen PROPERTIES TIMEOUT 15)
+
+    add_executable(audio_tap_test
+        tests/cpp/audio_tap_test.mm
+        plugin/audio/AudioTap.mm
+    )
+    target_include_directories(audio_tap_test PRIVATE plugin/audio)
+    target_compile_features(audio_tap_test PRIVATE cxx_std_20)
+    target_compile_options(audio_tap_test PRIVATE
+        -arch arm64
+        -mmacosx-version-min=14.2
+        -isysroot "${ZZZ_SDK}"
+        -fobjc-arc
+        -Wall -Wextra -Werror
+        -UNDEBUG
+    )
+    target_link_options(audio_tap_test PRIVATE
+        -arch arm64
+        -mmacosx-version-min=14.2
+        -isysroot "${ZZZ_SDK}"
+        "SHELL:-framework Foundation"
+        "SHELL:-framework CoreAudio"
+        "SHELL:-framework AudioToolbox"
+    )
+    set_target_properties(audio_tap_test PROPERTIES OSX_ARCHITECTURES arm64)
+    add_test(NAME audio_tap COMMAND audio_tap_test)
+    set_tests_properties(audio_tap PROPERTIES TIMEOUT 15)
 endif()

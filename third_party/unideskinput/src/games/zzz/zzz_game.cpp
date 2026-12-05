@@ -17,6 +17,7 @@ namespace unideskinput {
 
 ZZZGame::ZZZGame() {
   SetIsHoyoGame(true);
+  SetStartupDelay(0.0f);
   SetIl2CppRuntime(std::make_unique<ZZZIl2CppRuntime>(GetUnityLibraryPath()));
   il2cpp_ = GetIl2CppRuntime<ZZZIl2CppRuntime>();
 }

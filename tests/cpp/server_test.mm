@@ -59,7 +59,8 @@ static NSDictionary* RoundTrip(int fd, NSDictionary* payload)
 int main()
 {
     @autoreleasepool {
-        GetVirtualGamepad().attach(GamepadProfile::Xbox);
+        GetVirtualGamepad().installHooks();
+        assert(!GetVirtualGamepad().attached());
 
         int fds[2];
         assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
@@ -87,11 +88,18 @@ int main()
                 NSDictionary* ping_resp = RoundTrip(fds[0], @{ @"op": @"ping" });
                 assert([ping_resp[@"ok"] isEqual:@YES]);
 
+                // begin 不应自动挂载虚拟手柄，避免默认 PC 键鼠模式启动时触发手柄切换。
                 assert([RoundTrip(fds[0], @{ @"op": @"begin" })[@"ok"] isEqual:@YES]);
+                NSDictionary* status_before_pad = RoundTrip(fds[0], @{ @"op": @"status" });
+                assert([status_before_pad[@"ok"] isEqual:@YES]);
+                assert([status_before_pad[@"gamepad"][@"attached"] isEqual:@NO]);
+
+                // 显式发送手柄按键时再按需挂载虚拟手柄。
                 assert([RoundTrip(fds[0], @{ @"op": @"gamepad_key", @"key": @"xbox_a", @"down": @YES })[@"ok"] isEqual:@YES]);
 
                 NSDictionary* status = RoundTrip(fds[0], @{ @"op": @"status" });
                 assert([status[@"ok"] isEqual:@YES]);
+                assert([status[@"gamepad"][@"attached"] isEqual:@YES]);
                 assert([status[@"gamepad"][@"button_a_pressed"] isEqual:@YES]);
 
                 // 直接断开连接，验证服务端在主队列自动复位按键

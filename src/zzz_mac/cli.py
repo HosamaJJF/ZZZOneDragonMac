@@ -179,12 +179,17 @@ def _cmd_doctor(_args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
         win = info.get("window", {})
         pad = info.get("gamepad", {})
         desk = info.get("desktop", {})
+        pad_text = (
+            f"{pad.get('profile')}({pad.get('vendor_name')})"
+            if pad.get("attached")
+            else "standby(on-demand)"
+        )
         print(
             f"[OK] 插件在线: pid={info.get('pid')} v{info.get('version')} "
             f"desktop_ready={desk.get('ready')}({desk.get('state')}, "
             f"render={desk.get('render_width')}x{desk.get('render_height')}, "
             f"cursor_lock={desk.get('cursor_lock_state')}) "
-            f"gamepad={pad.get('profile')}({pad.get('vendor_name')}) "
+            f"gamepad={pad_text} "
             f"window={win.get('ns_content_width')}x{win.get('ns_content_height')}pt "
             f"scale={win.get('backing_scale_factor')} -> {win.get('pixel_width')}x{win.get('pixel_height')}px"
         )

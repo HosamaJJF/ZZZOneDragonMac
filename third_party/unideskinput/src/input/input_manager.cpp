@@ -134,7 +134,7 @@ void InputManager::NotifyResolutionChanged() {
 }
 
 void InputManager::OnKeyChanged(KeyCode keycode, bool pressed) {
-  if (!is_focused_ || !enable_keyboard_input_ || automation_active_) {
+  if (!is_focused_ || !enable_keyboard_input_) {
     return;
   }
   for (const auto& handler : input_handlers_) {
@@ -143,7 +143,7 @@ void InputManager::OnKeyChanged(KeyCode keycode, bool pressed) {
 }
 
 void InputManager::OnMouseButtonChanged(int button, bool pressed) {
-  if (!is_focused_ || !enable_mouse_input_ || automation_active_) {
+  if (!is_focused_ || !enable_mouse_input_) {
     return;
   }
   for (const auto& handler : input_handlers_) {
@@ -152,7 +152,7 @@ void InputManager::OnMouseButtonChanged(int button, bool pressed) {
 }
 
 void InputManager::OnMousePositionChanged(float x, float y) {
-  if (!is_focused_ || !enable_mouse_input_ || automation_active_) {
+  if (!is_focused_ || !enable_mouse_input_) {
     return;
   }
   for (const auto& handler : input_handlers_) {
@@ -161,7 +161,7 @@ void InputManager::OnMousePositionChanged(float x, float y) {
 }
 
 void InputManager::OnMouseMoved(float delta_x, float delta_y) {
-  if (!is_focused_ || !enable_mouse_input_ || automation_active_) {
+  if (!is_focused_ || !enable_mouse_input_) {
     return;
   }
   const PluginSettings& settings = PluginSettingsStore::GetInstance().Get();
@@ -176,7 +176,7 @@ void InputManager::OnMouseMoved(float delta_x, float delta_y) {
 }
 
 void InputManager::OnMouseScroll(float delta_x, float delta_y) {
-  if (!is_focused_ || !enable_mouse_input_ || automation_active_) {
+  if (!is_focused_ || !enable_mouse_input_) {
     return;
   }
   const PluginSettings& settings = PluginSettingsStore::GetInstance().Get();

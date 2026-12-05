@@ -29,15 +29,15 @@ __attribute__((constructor)) static void ZZZPlayCoverBridgeLoad()
             return;
         }
 
-        // 在游戏初始化前先安装 GameController hook，启动 Unidesk PC 模式与本地 RPC 服务。
+        // 在游戏初始化前安装 GameController hook（按需挂载，避免启动时触发手柄模式覆盖键鼠布局），
+        // 同时尽早启动 Unidesk PC 模式补丁与本地 RPC 服务。
         zzzbridge::GetVirtualGamepad().installHooks();
         zzzbridge::GetDesktopInput().start();
         zzzbridge::StartServer();
 
         dispatch_async(dispatch_get_main_queue(), ^{
-            zzzbridge::GetVirtualGamepad().attach(zzzbridge::GamepadProfile::Xbox);
             os_log_info(OS_LOG_DEFAULT,
-                        "[ZZZPlayCoverBridge] loaded for %{public}@",
+                        "[ZZZPlayCoverBridge] loaded for %{public}@ (PC keyboard/mouse default, virtual gamepad on-demand)",
                         bundle_id ?: @"<unknown>");
         });
     }

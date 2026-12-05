@@ -200,7 +200,7 @@ bool WriteEndpoint(uint16_t port, NSString* token)
     NSDictionary* endpoint = @{
         @"protocol": @1,
         @"plugin": @"ZZZPlayCoverBridge",
-        @"version": @"0.1.0",
+        @"version": @"0.2.0",
         @"host": @"127.0.0.1",
         @"port": @(port),
         @"pid": @(getpid()),
@@ -239,15 +239,14 @@ NSDictionary* transport::ExecuteCommand(NSDictionary* request)
             };
         }
         if (op == "begin") {
-            if (!gamepad.attached()) gamepad.attach(gamepad.profile());
-            gamepad.reset();
+            if (gamepad.attached()) gamepad.reset();
             desktop.resetAll();
             desktop.setAutomationActive(true);
             g_automation_active.store(true);
             return @{ @"ok": @YES, @"automation": @YES };
         }
         if (op == "end") {
-            gamepad.reset();
+            if (gamepad.attached()) gamepad.reset();
             desktop.setAutomationActive(false);
             g_automation_active.store(false);
             return @{ @"ok": @YES, @"automation": @NO };

@@ -68,7 +68,7 @@ uv run zzz-mac probe-desktop --click 554 975
 # 测试虚拟手柄插件状态与测试按键
 uv run zzz-mac probe-gamepad
 
-# 启动完整绝区零一条龙 PySide6 界面（接入 PlayCover 控制器）
+# 启动完整绝区零一条龙 PySide6 界面（接入 PlayCover 控制器，按上游「自动更新」配置同步代码；加 --no-auto-update 可跳过本次启动更新）
 uv run zzz-mac launch
 
 # 启动 / 优雅关闭 PlayCover 绝区零

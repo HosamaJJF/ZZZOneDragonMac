@@ -21,6 +21,7 @@ from zzz_mac.game_lifecycle import (
     launch_playcover_game,
 )
 from zzz_mac.paths import get_logs_dir, get_self_launch_command
+from zzz_mac.upstream import ENV_SKIP_AUTO_UPDATE, ensure_upstream_git_exclude
 from zzz_mac.win32_shims import install_win32_shims
 
 logger = logging.getLogger("zzz_mac.patches")
@@ -177,6 +178,8 @@ def _patch_app_utils() -> None:
 
     def mac_start_one_dragon(restart: bool) -> None:
         env = os.environ.copy()
+        # 刚完成界面内代码同步并点击「立即重启」时，跳过新进程的重复启动拉取
+        env[ENV_SKIP_AUTO_UPDATE] = "1"
         subprocess.Popen(get_self_launch_command("launch"), env=env)
         if restart:
             sys.exit(0)
@@ -510,6 +513,7 @@ def _patch_gui_interfaces(mac_config: MacBridgeConfig) -> None:
     from one_dragon.utils import os_utils
     from one_dragon.utils.i18_utils import gt
     from one_dragon_qt.view.one_dragon.one_dragon_run_interface import OneDragonRunInterface
+    from one_dragon_qt.view.resource_management_interface import ResourceManagementInterface
     from one_dragon_qt.view.setting.setting_custom_interface import SettingCustomInterface
     from one_dragon_qt.widgets.setting_card.expand_setting_card_group import (
         ExpandSettingCardGroup,
@@ -882,6 +886,20 @@ def _patch_gui_interfaces(mac_config: MacBridgeConfig) -> None:
         mac_get_widget_at_top.__zzz_mac_patched__ = True  # type: ignore[attr-defined]
         OneDragonRunInterface.get_widget_at_top = mac_get_widget_at_top
 
+    if not getattr(ResourceManagementInterface.get_content_widget, "__zzz_mac_patched__", False):
+        orig_rm_get_content = ResourceManagementInterface.get_content_widget
+
+        def mac_rm_get_content(self):
+            widget = orig_rm_get_content(self)
+            if hasattr(self, "auto_update_code_opt"):
+                self.auto_update_code_opt.setContent(
+                    "启动应用或定时运行一条龙时，自动检测并更新上游代码"
+                )
+            return widget
+
+        mac_rm_get_content.__zzz_mac_patched__ = True  # type: ignore[attr-defined]
+        ResourceManagementInterface.get_content_widget = mac_rm_get_content
+
 
 def _patch_qfluentwidgets_style_lifetime() -> None:
     """修复 pyside6-fluent-widgets 菜单临时 QStyle 悬空指针崩溃（PySide6 6.11 + macOS SIGSEGV）。
@@ -999,6 +1017,7 @@ def apply_runtime_patches(
     cfg = (mac_config or MacBridgeConfig.load()).resolve_defaults()
     install_win32_shims()
     upstream_dir = attach_upstream_path(cfg.upstream_path)
+    ensure_upstream_git_exclude(upstream_dir)
 
     from one_dragon.utils import os_utils
 

@@ -1,0 +1,57 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "zzz-one-dragon-mac"
+version = "0.1.0"
+description = "ZenlessZoneZero-OneDragon macOS (PlayCover) 外置适配层与虚拟手柄/分辨率插件"
+readme = "README.md"
+requires-python = ">=3.11.9,<3.12"
+dependencies = [
+    # 与上游 ZenlessZoneZero-OneDragon 保持一致的跨平台依赖（去除 Windows 独占包）
+    "pyside6==6.11.1",
+    "pyside6-fluent-widgets==1.11.2",
+    "pyyaml==6.0.3",
+    "numpy==2.4.6",
+    "opencv-python==4.13.0.92",
+    "pyautogui==0.9.54",
+    "pynput==1.8.1",
+    "onnxruntime==1.24.4",
+    "shapely==2.1.2",
+    "pyclipper==1.4.0",
+    "scipy==1.17.1",
+    "requests==2.34.2",
+    "gensim==4.4.0",
+    "pygit2==1.19.3",
+    "psutil==7.2.2",
+    "websocket-client==1.9.2",
+    "pillow>=10.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.4.1",
+    "ruff>=0.15.18",
+]
+
+[project.scripts]
+zzz-mac = "zzz_mac.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/zzz_mac"]
+
+[tool.uv]
+environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests/python"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM"]
+ignore = ["E501"]

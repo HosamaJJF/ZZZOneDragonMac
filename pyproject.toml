@@ -34,6 +34,9 @@ dev = [
     "pytest>=8.4.1",
     "ruff>=0.15.18",
 ]
+packaging = [
+    "pyinstaller==6.21.0",
+]
 
 [project.scripts]
 zzz-mac = "zzz_mac.cli:main"

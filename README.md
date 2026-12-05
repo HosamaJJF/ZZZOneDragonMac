@@ -102,6 +102,25 @@ uv run zzz-mac schedule remove
 
 > 提示：若 Mac 在计划时间处于睡眠状态，macOS `launchd` 会在唤醒后自动补跑；如需让 Mac 每天按时自动唤醒（接通电源时），可执行一次 `sudo pmset repeat wakeorpoweron MTWRFSU 04:58:00`。
 
+### 5. 打包开箱即用 `.app` 与 `.dmg`
+
+```bash
+# 安装打包依赖（PyInstaller）
+uv sync --group dev --group packaging
+
+# 一键构建原生动态库 + 生成图标 + 打包 ZZZOneDragonMac.app + 签名冒烟 + 生成 DMG
+uv run python packaging/build_app.py --dmg
+```
+
+构建产物位于：
+- `dist/ZZZOneDragonMac.app`（独立 Apple Silicon 应用包，可直接拖入 `/Applications` 双击运行）
+- `dist/ZZZOneDragonMac-mac-<version>-arm64.dmg`（带 `/Applications` 快捷方式的安装镜像）
+
+开箱即用说明：
+- **首次启动自动配置**：双击 `ZZZOneDragonMac.app` 后会弹出启动准备窗口，自动使用内置 `pygit2` 拉取纯净上游仓库到 `~/Library/Application Support/ZZZOneDragonMac/upstream/`（无需安装 Python、uv、Xcode 或 git），并自动将包内 `libZZZPlayCoverBridge.dylib` 同步到 PlayCover `UserPlugins`。
+- **更新 `.app` = 更新启动器**：后续发布新版 `.app` 时直接覆盖替换 `/Applications/ZZZOneDragonMac.app` 即可保留全部账号配置、运行记录、模型与上游仓库；新版启动时会自动检测并同步新版 PlayCover 桥接插件。
+- **命令行与定时任务调用 `.app`**：可直接运行 `/Applications/ZZZOneDragonMac.app/Contents/MacOS/ZZZOneDragonMac -o -c`（兼容原版启动器参数），在 `.app` 中开启「定时每日运行（macOS）」也会自动注册指向 `.app` 自身可执行文件的 `launchd` 任务。
+
 ## 运行测试
 
 ```bash

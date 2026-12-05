@@ -17,6 +17,7 @@ build/
 upstream/
 config/local.yml
 logs/
+locks/
 .debug/
 
 # macOS

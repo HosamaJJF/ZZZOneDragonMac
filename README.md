@@ -19,7 +19,7 @@
 4. **无头运行、macOS 定时调度与 `.app` 就绪分层 (`src/zzz_mac/headless.py`, `scheduler.py`, `paths.py`)**
    - 支持兼容原版启动器参数的无头一条龙运行（`run-onedragon` / `-o --close-game --sleep`），内置单实例互斥锁与 `caffeinate` 防空闲睡眠。
    - 内置 macOS `launchd` 用户级定时任务管理（`zzz-mac schedule` 与 GUI「一条龙运行 → 定时每日运行（macOS）」）。
-   - 已将只读原生库/启动器与可写数据目录解耦（源码模式使用仓库目录，未来 `.app` 打包模式自动落盘至 `~/Library/Application Support/ZZZOneDragonMac`，支持 `ZZZ_MAC_DATA_DIR` 覆盖，确保后续覆盖更新 `.app` 即可更新启动器且不丢失配置与上游仓库）。
+   - 已将只读原生库/启动器与可写数据目录解耦（源码模式使用仓库目录，`.app` 打包模式自动落盘至 `~/Library/Application Support/ZZZOneDragonMac`，支持 `ZZZ_MAC_DATA_DIR` 覆盖，确保后续覆盖更新 `.app` 即可更新启动器且不丢失配置与上游仓库）。
 
 ## 快速开始
 

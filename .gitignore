@@ -16,6 +16,7 @@ build/
 # Upstream clean checkout & runtime user data
 upstream/
 config/local.yml
+config/mac_bridge.yml
 logs/
 locks/
 .debug/

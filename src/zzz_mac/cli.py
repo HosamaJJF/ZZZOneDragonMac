@@ -40,7 +40,10 @@ def _path_status(path: Path, *, expect_dir: bool = False) -> str:
 
 def _cmd_doctor(_args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
     print("=== ZZZOneDragonMac 环境自检 ===")
-    print(f"配置文件: bundle_id={cfg.bundle_id}, maatools={cfg.maatools_address}, profile={cfg.gamepad_profile}")
+    print(
+        f"配置文件: bundle_id={cfg.bundle_id}, input_mode={cfg.input_mode}, "
+        f"maatools={cfg.maatools_address}, profile={cfg.gamepad_profile}"
+    )
 
     app_path = playcover_app_path(cfg.bundle_id)
     app_status = _path_status(app_path, expect_dir=True)
@@ -94,8 +97,12 @@ def _cmd_doctor(_args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
         bridge.close()
         win = info.get("window", {})
         pad = info.get("gamepad", {})
+        desk = info.get("desktop", {})
         print(
-            f"[OK] 插件在线: pid={info.get('pid')} "
+            f"[OK] 插件在线: pid={info.get('pid')} v{info.get('version')} "
+            f"desktop_ready={desk.get('ready')}({desk.get('state')}, "
+            f"render={desk.get('render_width')}x{desk.get('render_height')}, "
+            f"cursor_lock={desk.get('cursor_lock_state')}) "
             f"gamepad={pad.get('profile')}({pad.get('vendor_name')}) "
             f"window={win.get('ns_content_width')}x{win.get('ns_content_height')}pt "
             f"scale={win.get('backing_scale_factor')} -> {win.get('pixel_width')}x{win.get('pixel_height')}px"
@@ -170,6 +177,47 @@ def _cmd_probe_gamepad(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
             bridge.end()
         status = bridge.status()
         print(json.dumps(status, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        bridge.close()
+
+
+def _cmd_probe_desktop(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
+    bridge = BridgeClient(cfg.endpoint_path)
+    try:
+        status = bridge.connect()
+        desk = status.get("desktop", {})
+        print("PC 键鼠模式状态:", json.dumps(desk, ensure_ascii=False))
+        if not desk.get("ready"):
+            print("提示: PC 键鼠运行时尚未就绪，请等待游戏加载完成后重试。", file=sys.stderr)
+            return 1
+        bridge.begin()
+        try:
+            if args.click:
+                x, y = args.click
+                nx = x / 1920.0
+                ny = y / 1080.0
+                print(f"后台点击标准坐标 ({x}, {y}) -> norm=({nx:.4f}, {ny:.4f})")
+                if args.alt:
+                    bridge.set_desktop_key("left_alt", True)
+                    time.sleep(0.15)
+                bridge.mouse_move(nx, ny)
+                time.sleep(0.02)
+                bridge.mouse_button(0, True, nx=nx, ny=ny)
+                time.sleep(max(0.03, args.duration))
+                bridge.mouse_button(0, False, nx=nx, ny=ny)
+                if args.alt:
+                    bridge.set_desktop_key("left_alt", False)
+            if args.key:
+                print(f"后台发送按键: {args.key} (duration={args.duration}s)")
+                bridge.set_desktop_key(args.key, True)
+                time.sleep(max(0.03, args.duration))
+                bridge.set_desktop_key(args.key, False)
+            if args.scroll:
+                print(f"后台发送滚轮: dy={args.scroll}")
+                bridge.mouse_scroll(0.0, float(args.scroll))
+        finally:
+            bridge.end()
         return 0
     finally:
         bridge.close()
@@ -274,6 +322,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_pad.add_argument("--key", default="", help="测试点按的键名，如 xbox_a")
     p_pad.add_argument("--duration", type=float, default=0.1, help="测试按键按住时长（秒）")
 
+    p_desk = sub.add_parser("probe-desktop", help="探测插件 PC 键鼠模式并测试后台点击/按键/滚轮")
+    p_desk.add_argument("--click", nargs=2, type=float, metavar=("X", "Y"), help="在 1920×1080 坐标后台点击左键")
+    p_desk.add_argument("--alt", action="store_true", help="点击时按住 LeftAlt（大世界解锁光标）")
+    p_desk.add_argument("--key", default="", help="后台测试点按的键名，如 esc / f / m")
+    p_desk.add_argument("--scroll", type=float, default=0.0, help="后台测试滚轮 Y 增量（负值向下）")
+    p_desk.add_argument("--duration", type=float, default=0.08, help="按键/点击按住时长（秒）")
+
     p_cap = sub.add_parser("poc-capture", help="测试 MaaTools 截图帧率、分辨率与可选保存")
     p_cap.add_argument("--address", default="", help="覆盖 MaaTools 地址，如 127.0.0.1:1717")
     p_cap.add_argument("--frames", type=int, default=5, help="连续抓图帧数")
@@ -296,6 +351,7 @@ def main(argv: list[str] | None = None) -> int:
         "install-plugin": _cmd_install_plugin,
         "align-window": _cmd_align_window,
         "probe-gamepad": _cmd_probe_gamepad,
+        "probe-desktop": _cmd_probe_desktop,
         "poc-capture": _cmd_poc_capture,
         "launch": _cmd_launch,
     }

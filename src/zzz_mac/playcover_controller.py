@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import subprocess
 import time
 from typing import TYPE_CHECKING
@@ -13,6 +14,7 @@ from zzz_mac.bridge_client import BridgeClient, BridgeError
 from zzz_mac.config import MacBridgeConfig
 from zzz_mac.maatools import MaaToolsClient, MaaToolsError
 from zzz_mac.playcover_gamepad import PlayCoverGamepadController
+from zzz_mac.playcover_keyboard import PlayCoverDesktopKeyboardController
 from zzz_mac.playcover_window import PlayCoverGameWindow
 
 if TYPE_CHECKING:
@@ -23,59 +25,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger("zzz_mac.controller")
 
 
-class _FallbackTextKeyboard:
-    """当上游少数逻辑调用 controller.keyboard_controller.keyboard.type() 时的安全兜底。"""
-
-    def __init__(self, gamepad: PlayCoverGamepadController) -> None:
-        self._gamepad = gamepad
-        self.keyboard = self
-
-    def type(self, text: str) -> None:
-        # PlayCover 绝区零多为移动端登录态；非关键文本输入给出清晰日志而不崩溃。
-        logger.warning("PlayCover 模式暂不支持自动键入文本（长度=%d），请在游戏内手动输入", len(text))
-
-    def press(self, key: str, press_time: float | None = None) -> None:
-        mapping = {
-            "w": "xbox_ls_up",
-            "s": "xbox_ls_down",
-            "a": "xbox_ls_left",
-            "d": "xbox_ls_right",
-            "esc": "xbox_start",
-            "escape": "xbox_start",
-        }
-        mapped = mapping.get(str(key).lower())
-        if mapped:
-            self._gamepad.press(mapped, press_time=press_time)
-        else:
-            logger.debug("忽略 PlayCover 未映射键盘按键 press(%r)", key)
-
-    def release(self, key: str) -> None:
-        mapping = {
-            "w": "xbox_ls_up",
-            "s": "xbox_ls_down",
-            "a": "xbox_ls_left",
-            "d": "xbox_ls_right",
-            "esc": "xbox_start",
-            "escape": "xbox_start",
-        }
-        mapped = mapping.get(str(key).lower())
-        if mapped:
-            self._gamepad.release(mapped)
-
-    def tap(self, key: str) -> None:
-        self.press(key, press_time=0.05)
-
-    def reset(self) -> None:
-        self._gamepad.reset()
-
-
 def create_playcover_controller_class():
     """延迟构造继承自上游 ZPcController 的类（确保 isinstance(ctrl, ZPcController) 成立）。"""
     from one_dragon.base.controller.controller_base import ControllerBase
     from zzz_od.controller.zzz_pc_controller import ZPcController
 
     class ZPlayCoverController(ZPcController):
-        """面向 macOS PlayCover（MaaTools 截图/触控 + 插件虚拟手柄）的绝区零控制器。"""
+        """面向 macOS PlayCover（MaaTools 截图 + Unidesk PC 键鼠/虚拟手柄插件）的绝区零控制器。"""
 
         def __init__(
             self,
@@ -104,19 +60,20 @@ def create_playcover_controller_class():
                 standard_height=standard_height,
             )
 
+            self.desktop_controller = PlayCoverDesktopKeyboardController(self.bridge)
             self.xbox_controller = PlayCoverGamepadController(self.bridge, profile="xbox")
             self.ds4_controller = PlayCoverGamepadController(self.bridge, profile="ds4")
-            self.btn_controller = self.xbox_controller
-            self.keyboard_controller = _FallbackTextKeyboard(self.btn_controller)
+            self.btn_controller = self.desktop_controller
+            self.keyboard_controller = self.desktop_controller
             self.screenshot_controller = None
             self.screenshot_method = "maatools"
 
-            self.background_mode: bool = True
+            self.background_mode: bool = False
             self.mouse_flash_duration: float = 0.0
-            self._game_input_mode: str = "gamepad"
+            self._game_input_mode: str = "keyboard"
             self.is_moving: bool = False
 
-            self._apply_gamepad_profile(self._selected_profile())
+            self._apply_input_mode()
 
         def _selected_profile(self) -> str:
             cfg_type = getattr(self.game_config, "background_gamepad_type", None)
@@ -132,34 +89,71 @@ def create_playcover_controller_class():
                 profile = "xbox"
                 self.btn_controller = self.xbox_controller
                 self.btn_controller.set_key_press_time(self.game_config.xbox_key_press_time)
-            self.keyboard_controller = _FallbackTextKeyboard(self.btn_controller)
+            self.background_mode = True
+            self._game_input_mode = "gamepad"
             self.action_keys = self.game_config.get_action_keys(profile)
             self.gamepad_action_keys = self.game_config.get_gamepad_action_keys(profile)
             if self.bridge.connected:
                 with contextlib.suppress(BridgeError):
                     self.bridge.set_profile(profile)
 
+        def _apply_desktop_kbm_mode(self) -> None:
+            self.btn_controller = self.desktop_controller
+            self.keyboard_controller = self.desktop_controller
+            self.background_mode = False
+            self._game_input_mode = "keyboard"
+            self.action_keys = self.game_config.get_action_keys("keyboard")
+            self.gamepad_action_keys = self.game_config.get_gamepad_action_keys(
+                self._selected_profile()
+            )
+
+        def _apply_input_mode(self) -> None:
+            if self.mac_config.input_mode == "hybrid":
+                self._apply_gamepad_profile(self._selected_profile())
+            else:
+                self._apply_desktop_kbm_mode()
+
+        def _ensure_desktop_ready(self) -> bool:
+            if self.mac_config.input_mode == "touch":
+                return False
+            if not self.bridge.connected:
+                return False
+            if self.bridge.desktop_ready:
+                return True
+            with contextlib.suppress(Exception):
+                self.bridge.status()
+            return self.bridge.desktop_ready
+
         def sync_game_config(self, game_config: GameConfig) -> None:
             self.game_config = game_config
-            self._apply_gamepad_profile(self._selected_profile())
+            self._apply_input_mode()
 
         def enable_xbox(self) -> None:
-            self._apply_gamepad_profile("xbox")
+            if self.mac_config.input_mode == "hybrid":
+                self._apply_gamepad_profile("xbox")
+            else:
+                self._apply_desktop_kbm_mode()
 
         def enable_ds4(self) -> None:
-            self._apply_gamepad_profile("ds4")
+            if self.mac_config.input_mode == "hybrid":
+                self._apply_gamepad_profile("ds4")
+            else:
+                self._apply_desktop_kbm_mode()
 
         def enable_keyboard(self) -> None:
-            # PlayCover 下始终保持虚拟手柄动作映射，避免落回 Win32 键盘模拟。
-            self._apply_gamepad_profile(self._selected_profile())
+            self._apply_desktop_kbm_mode()
 
         def enable_foreground_mode(self) -> None:
-            self.background_mode = True
-            self._apply_gamepad_profile(self._selected_profile())
+            # PlayCover 插件在 PC 键鼠模式下同样支持纯后台注入，不抢焦点。
+            self._apply_desktop_kbm_mode()
 
         def enable_background_mode(self, gamepad_type: str = "xbox") -> None:
-            self.background_mode = True
-            self._apply_gamepad_profile(gamepad_type)
+            if self.mac_config.input_mode == "hybrid":
+                self._apply_gamepad_profile(gamepad_type)
+            else:
+                # 在 PlayCover 上即使上游勾选了“后台模式”，默认仍走 Unidesk PC 键鼠后台注入，
+                # 避免切入 iOS 屏蔽点击的手柄模式。
+                self._apply_desktop_kbm_mode()
 
         def init_game_win(self) -> bool:
             try:
@@ -169,15 +163,16 @@ def create_playcover_controller_class():
                 logger.warning("连接 MaaTools(%s) 失败: %s", self.maatools.address, exc)
                 return False
 
-            # 插件连接可选但强烈推荐（用于虚拟手柄与动态分辨率对齐）
             try:
                 if not self.bridge.connected:
                     self.bridge.connect()
-                self.bridge.set_profile(self._selected_profile())
+                if self.mac_config.input_mode == "hybrid":
+                    self.bridge.set_profile(self._selected_profile())
                 if self.mac_config.auto_align_window:
                     self.align_game_window()
+                self.bridge.status()
             except (BridgeError, OSError, TimeoutError) as exc:
-                logger.warning("连接 PlayCover 手柄插件失败（仅 MaaTools 截图/触控可用）: %s", exc)
+                logger.warning("连接 PlayCover 插件失败（仅 MaaTools 截图/触控可用）: %s", exc)
 
             return self.maatools.connected
 
@@ -193,14 +188,13 @@ def create_playcover_controller_class():
                 lock_size=self.mac_config.lock_size,
             )
             if self.maatools.connected:
-                # 给 Catalyst / Metal 少许时间完成动态分辨率切换再刷新 MaaTools SIZE
                 time.sleep(0.15)
                 with contextlib.suppress(Exception):
                     self.maatools.refresh_size()
             return resp
 
         def init_before_context_run(self) -> bool:
-            self._apply_gamepad_profile(self._selected_profile())
+            self._apply_input_mode()
             ready = self.init_game_win()
             if ready and self.bridge.connected:
                 with contextlib.suppress(BridgeError):
@@ -208,7 +202,8 @@ def create_playcover_controller_class():
             return ready
 
         def cleanup_after_app_shutdown(self) -> None:
-            self.btn_controller.reset()
+            self.desktop_controller.reset()
+            self.xbox_controller.reset()
             if self.bridge.connected:
                 with contextlib.suppress(Exception):
                     self.bridge.end()
@@ -216,7 +211,8 @@ def create_playcover_controller_class():
             self.maatools.close()
 
         def active_window(self) -> None:
-            self.game_win.active()
+            # 后台插件注入无需强抢前台焦点；保持窗口状态有效即可。
+            return None
 
         def set_window_title(self, new_title: str) -> None:
             self.game_win.update_win_title(new_title)
@@ -250,6 +246,7 @@ def create_playcover_controller_class():
             self._game_input_mode = "gamepad"
 
         def _ensure_mouse_mode(self) -> bool:
+            self._game_input_mode = "keyboard"
             return True
 
         def _send_activate(self) -> bool:
@@ -262,7 +259,8 @@ def create_playcover_controller_class():
             pc_alt: bool = False,
             gamepad_key: str | None = None,
         ) -> bool:
-            if gamepad_key and self.bridge.connected:
+            # 1. 混用模式下优先使用手柄快捷键（如打开菜单/地图/快捷手册）
+            if self.mac_config.input_mode == "hybrid" and gamepad_key and self.bridge.connected:
                 raw_keys = self.gamepad_action_keys.get(gamepad_key, [])
                 if raw_keys:
                     if len(raw_keys) == 1:
@@ -271,14 +269,48 @@ def create_playcover_controller_class():
                         self.btn_controller.tap_combo(raw_keys)
                     return True
 
+            # 2. Unidesk PC 模式：通过插件在后台向 Unity InputSystem/Legacy 注入原生鼠标点击
+            if self._ensure_desktop_ready():
+                norm: tuple[float, float] | None = None
+                if pos is not None:
+                    norm = self.game_win.get_normalized_pos(pos)
+                    if norm is None:
+                        logger.error("点击坐标超出标准窗口范围: %s", pos)
+                        return False
+                try:
+                    if pc_alt:
+                        self.bridge.set_desktop_key("left_alt", True)
+                        time.sleep(0.15)
+                    try:
+                        if norm is not None:
+                            nx, ny = norm
+                            self.bridge.mouse_move(nx, ny)
+                            time.sleep(0.015)
+                            self.bridge.mouse_button(0, True, nx=nx, ny=ny)
+                            time.sleep(max(0.03, press_time))
+                            self.bridge.mouse_button(0, False, nx=nx, ny=ny)
+                        else:
+                            self.bridge.mouse_button(0, True)
+                            time.sleep(max(0.03, press_time))
+                            self.bridge.mouse_button(0, False)
+                    finally:
+                        if pc_alt and self.bridge.connected:
+                            with contextlib.suppress(Exception):
+                                self.bridge.set_desktop_key("left_alt", False)
+                    return True
+                except Exception as exc:
+                    logger.error("插件 PC 鼠标点击失败: %s", exc)
+                    return False
+
+            # 3. 回退：触屏模式下通过 MaaTools TUCH 注入（使用修正后的 UIWindow 坐标映射）
             if pos is None:
                 return False
-            scaled = self.game_win.get_scaled_game_pos(pos)
+            scaled = self.game_win.get_maatools_touch_pos(pos)
             if scaled is None:
                 logger.error("点击坐标超出标准窗口范围: %s", pos)
                 return False
             try:
-                self.maatools.click(int(scaled.x), int(scaled.y), press_time=max(0.02, press_time))
+                self.maatools.click(int(scaled.x), int(scaled.y), press_time=max(0.03, press_time))
                 return True
             except Exception as exc:
                 logger.error("MaaTools 点击失败: %s", exc)
@@ -294,11 +326,6 @@ def create_playcover_controller_class():
         ) -> None:
             if start is None:
                 start = self.center_point
-            scaled_start = self.game_win.get_scaled_game_pos(start)
-            scaled_end = self.game_win.get_scaled_game_pos(end)
-            if scaled_start is None or scaled_end is None:
-                logger.error("拖拽坐标超出范围: start=%s end=%s", start, end)
-                return
 
             press_wait = 0.02 if timing is None else timing.press_wait
             release_wait = self.SLEEP_BEFORE_DRAG_END if timing is None else timing.release_wait
@@ -307,6 +334,40 @@ def create_playcover_controller_class():
                 if timing is None
                 else max(timing.move_duration, self.DRAG_MIN_DURATION)
             )
+
+            if self._ensure_desktop_ready():
+                norm_start = self.game_win.get_normalized_pos(start)
+                norm_end = self.game_win.get_normalized_pos(end)
+                if norm_start is None or norm_end is None:
+                    logger.error("拖拽坐标超出范围: start=%s end=%s", start, end)
+                    return
+                sx, sy = norm_start
+                ex, ey = norm_end
+                self.bridge.mouse_move(sx, sy)
+                time.sleep(0.015)
+                self.bridge.mouse_button(0, True, nx=sx, ny=sy)
+                try:
+                    if press_wait > 0:
+                        time.sleep(press_wait)
+                    steps = max(int(move_duration / 0.016), 5)
+                    step_dt = move_duration / steps
+                    for idx in range(1, steps + 1):
+                        t = idx / steps
+                        self.bridge.mouse_move(sx + (ex - sx) * t, sy + (ey - sy) * t)
+                        time.sleep(step_dt)
+                    if release_wait > 0:
+                        time.sleep(release_wait)
+                finally:
+                    if self.bridge.connected:
+                        with contextlib.suppress(Exception):
+                            self.bridge.mouse_button(0, False, nx=ex, ny=ey)
+                return
+
+            scaled_start = self.game_win.get_maatools_touch_pos(start)
+            scaled_end = self.game_win.get_maatools_touch_pos(end)
+            if scaled_start is None or scaled_end is None:
+                logger.error("拖拽坐标超出范围: start=%s end=%s", start, end)
+                return
             self.maatools.drag(
                 int(scaled_start.x),
                 int(scaled_start.y),
@@ -318,27 +379,59 @@ def create_playcover_controller_class():
             )
 
         def scroll(self, down: int, pos: Point | None = None) -> None:
-            # iOS/PlayCover 列表滚动使用垂直触控拖拽模拟：down > 0 表示内容向下滚（手指向上滑）。
+            if down == 0:
+                return
+            if self._ensure_desktop_ready():
+                nx: float | None = None
+                ny: float | None = None
+                if pos is not None:
+                    norm = self.game_win.get_normalized_pos(pos)
+                    if norm is None:
+                        logger.error("滚动坐标超出范围: %s", pos)
+                        return
+                    nx, ny = norm
+                # 上游约定 down > 0 表示向下滚动（对应负的 Unity scroll Y 增量）
+                step_sign = -1.0 if down > 0 else 1.0
+                for _ in range(abs(int(down))):
+                    self.bridge.mouse_scroll(0.0, step_sign * 3.0, nx=nx, ny=ny)
+                    time.sleep(0.02)
+                return
+
             from one_dragon.base.geometry.point import Point
 
             anchor = pos or self.center_point
             delta_y = max(-420, min(420, int(-down * 110)))
-            if delta_y == 0:
-                return
             end_y = max(40, min(self.standard_height - 40, int(anchor.y + delta_y)))
             self.drag_to(Point(int(anchor.x), end_y), start=anchor, duration=0.35)
 
         def move_mouse_relative(self, dx: float, dy: float) -> None:
             if dx == 0 and dy == 0:
                 return
+            if self.mac_config.input_mode == "hybrid" and self.background_mode:
+                self._gamepad_turn(dx, dy)
+                return
+            if self._ensure_desktop_ready():
+                dist = max(abs(dx), abs(dy))
+                steps = max(1, int(math.ceil(dist / 40.0)))
+                step_x = dx / steps
+                step_y = dy / steps
+                for idx in range(steps):
+                    self.bridge.mouse_delta(step_x, step_y)
+                    if idx + 1 < steps:
+                        time.sleep(0.016)
+                return
             self._gamepad_turn(dx, dy)
 
         def mouse_move(self, game_pos: Point) -> None:
-            # 触控模式下无需悬停移动光标
+            if self._ensure_desktop_ready():
+                norm = self.game_win.get_normalized_pos(game_pos)
+                if norm is not None:
+                    self.bridge.mouse_move(norm[0], norm[1])
+                    time.sleep(0.02)
             return None
 
         def input_str(self, to_input: str, interval: float = 0.1) -> None:
-            self.keyboard_controller.type(to_input)
+            self.keyboard_controller.type(to_input, interval=interval)
 
         def close_game(self) -> None:
             pid = self.bridge.pid

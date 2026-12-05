@@ -49,6 +49,11 @@ class BridgeClient:
         with self._lock:
             return self._socket is not None
 
+    @property
+    def desktop_ready(self) -> bool:
+        desktop = self.last_status.get("desktop")
+        return isinstance(desktop, dict) and bool(desktop.get("ready", False))
+
     def read_endpoint(self) -> dict[str, Any]:
         if not self.endpoint_path.is_file():
             raise BridgeError(
@@ -193,6 +198,50 @@ class BridgeClient:
 
     def reset_gamepad(self) -> dict[str, Any]:
         return self.request("gamepad_reset")
+
+    def set_desktop_key(self, key: str, down: bool) -> dict[str, Any]:
+        return self.request("key", key=key, down=bool(down))
+
+    def mouse_move(self, nx: float, ny: float) -> dict[str, Any]:
+        return self.request(
+            "mouse_move",
+            nx=max(0.0, min(1.0, float(nx))),
+            ny=max(0.0, min(1.0, float(ny))),
+        )
+
+    def mouse_button(
+        self,
+        button: int,
+        down: bool,
+        *,
+        nx: float | None = None,
+        ny: float | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"button": int(button), "down": bool(down)}
+        if nx is not None and ny is not None:
+            params["nx"] = max(0.0, min(1.0, float(nx)))
+            params["ny"] = max(0.0, min(1.0, float(ny)))
+        return self.request("mouse_button", **params)
+
+    def mouse_delta(self, dx: float, dy: float) -> dict[str, Any]:
+        return self.request("mouse_delta", dx=float(dx), dy=float(dy))
+
+    def mouse_scroll(
+        self,
+        dx: float,
+        dy: float,
+        *,
+        nx: float | None = None,
+        ny: float | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"dx": float(dx), "dy": float(dy)}
+        if nx is not None and ny is not None:
+            params["nx"] = max(0.0, min(1.0, float(nx)))
+            params["ny"] = max(0.0, min(1.0, float(ny)))
+        return self.request("mouse_scroll", **params)
+
+    def reset_all_inputs(self) -> dict[str, Any]:
+        return self.request("input_reset")
 
     def align_window(
         self,

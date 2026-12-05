@@ -48,7 +48,11 @@ def inspect_upstream(upstream_dir: Path) -> UpstreamStatus:
         text=True,
         check=False,
     )
-    dirty = tuple(line for line in status.stdout.splitlines() if line.strip())
+    dirty = tuple(
+        line
+        for line in status.stdout.splitlines()
+        if line.strip() and not (line.startswith("?? ") and Path(line[3:].strip()).name == ".DS_Store")
+    )
     return UpstreamStatus(
         exists=True,
         is_git_repo=head.returncode == 0,

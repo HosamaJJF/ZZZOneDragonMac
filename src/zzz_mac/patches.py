@@ -391,7 +391,7 @@ def _patch_gui_interfaces(mac_config: MacBridgeConfig) -> None:
         action_card = MultiPushSettingCard(
             icon=FluentIcon.SETTING,
             title="PlayCover 插件快捷操作",
-            content="需在 PlayCover 中加载 libZZZPlayCoverBridge.dylib 并在绝区零中切至手柄 UI",
+            content="需在 PlayCover 中加载 libZZZPlayCoverBridge.dylib 并在绝区零设置 → 输入切至「键鼠」PC UI",
             btn_list=[align_btn, reconnect_btn],
         )
         pc_group.addSettingCard(action_card)

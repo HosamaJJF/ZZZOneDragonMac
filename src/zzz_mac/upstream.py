@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import importlib
 import logging
 import os
@@ -11,10 +12,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 UPSTREAM_REPO_URL = "https://github.com/OneDragon-Anything/ZenlessZoneZero-OneDragon.git"
+UPSTREAM_REPO_CANDIDATES: tuple[tuple[str, str], ...] = (
+    ("GitHub", UPSTREAM_REPO_URL),
+    ("CNB", "https://cnb.cool/OneDragon-Anything/ZenlessZoneZero-OneDragon.git"),
+    ("Gitee", "https://gitee.com/OneDragon-Anything/ZenlessZoneZero-OneDragon.git"),
+)
 ENV_SKIP_AUTO_UPDATE = "ZZZ_MAC_SKIP_AUTO_UPDATE"
 _MACOS_EXCLUDE_PATTERNS: tuple[str, ...] = (".DS_Store", "._*")
 
 logger = logging.getLogger("zzz_mac.upstream")
+_SSL_CONFIGURED = False
 
 
 @dataclass(frozen=True)
@@ -36,12 +43,49 @@ class StartupSyncResult:
     message: str
 
 
-def find_git_executable() -> str:
-    """优先寻找可直接执行的 git（兼容受限环境变量场景）。"""
-    xcode_git = Path("/Applications/Xcode.app/Contents/Developer/usr/bin/git")
-    if xcode_git.is_file():
-        return str(xcode_git)
-    return shutil.which("git") or "/usr/bin/git"
+def configure_pygit2_ssl() -> None:
+    """为内置 pygit2/libgit2 显式配置 certifi CA 证书路径（确保独立 .app HTTPS 可用）。"""
+    global _SSL_CONFIGURED
+    if _SSL_CONFIGURED:
+        return
+    try:
+        import certifi
+        import pygit2
+
+        ca_file = certifi.where()
+        if ca_file and os.path.isfile(ca_file):
+            pygit2.settings.set_ssl_cert_locations(ca_file)
+            os.environ.setdefault("SSL_CERT_FILE", ca_file)
+            _SSL_CONFIGURED = True
+    except Exception as exc:
+        logger.debug("配置 pygit2 SSL 证书路径失败: %s", exc)
+
+
+def find_git_executable() -> str | None:
+    """优先寻找可直接执行的非桩 git（在未安装 Xcode CLT 的 Mac 上避免触发系统安装弹窗）。"""
+    candidates = (
+        "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+        "/Library/Developer/CommandLineTools/usr/bin/git",
+        "/opt/homebrew/bin/git",
+        "/usr/local/bin/git",
+    )
+    for path in candidates:
+        if Path(path).is_file():
+            return path
+    which_git = shutil.which("git")
+    if which_git and which_git != "/usr/bin/git":
+        return which_git
+    # /usr/bin/git 在未安装 CLT 时是 xcrun 桩，先检查 xcode-select 路径是否存在
+    if Path("/usr/bin/git").is_file():
+        res = subprocess.run(
+            ["/usr/bin/xcode-select", "-p"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return "/usr/bin/git"
+    return None
 
 
 def ensure_upstream_git_exclude(upstream_dir: Path) -> bool:
@@ -70,8 +114,35 @@ def ensure_upstream_git_exclude(upstream_dir: Path) -> bool:
         return False
 
 
+def _inspect_upstream_with_pygit2(upstream_dir: Path, src_dir: Path) -> UpstreamStatus | None:
+    try:
+        import pygit2
+
+        repo = pygit2.Repository(str(upstream_dir))
+        head_short = ""
+        with contextlib.suppress(Exception):
+            head_short = str(repo.head.target)[:7]
+        dirty = tuple(
+            path
+            for path, flag in sorted(repo.status().items())
+            if flag != pygit2.GIT_STATUS_IGNORED
+            and Path(path).name != ".DS_Store"
+            and not Path(path).name.startswith("._")
+        )
+        return UpstreamStatus(
+            exists=True,
+            is_git_repo=True,
+            is_clean=len(dirty) == 0,
+            head_short=head_short,
+            dirty_files=dirty,
+            src_dir=src_dir,
+        )
+    except Exception:
+        return None
+
+
 def inspect_upstream(upstream_dir: Path) -> UpstreamStatus:
-    """检查 upstream/ 上游仓库是否存在、是否纯净（确保上游 Git 自动更新可用）。"""
+    """检查 upstream/ 上游仓库是否存在、是否纯净（不依赖系统 git 二进制）。"""
     upstream_dir = Path(upstream_dir).resolve()
     src_dir = upstream_dir / "src"
     if not upstream_dir.is_dir():
@@ -79,7 +150,14 @@ def inspect_upstream(upstream_dir: Path) -> UpstreamStatus:
     if not (upstream_dir / ".git").exists():
         return UpstreamStatus(True, False, False, "", (), src_dir)
 
+    pygit_status = _inspect_upstream_with_pygit2(upstream_dir, src_dir)
+    if pygit_status is not None:
+        return pygit_status
+
     git = find_git_executable()
+    if not git:
+        return UpstreamStatus(True, False, False, "", (), src_dir)
+
     head = subprocess.run(
         [git, "-C", str(upstream_dir), "rev-parse", "--short", "HEAD"],
         capture_output=True,
@@ -107,20 +185,85 @@ def inspect_upstream(upstream_dir: Path) -> UpstreamStatus:
     )
 
 
-def ensure_upstream_cloned(upstream_dir: Path, repo_url: str = UPSTREAM_REPO_URL) -> Path:
-    """若 upstream/ 不存在则浅克隆纯净上游仓库；已存在则不改动其内容。"""
+def _clone_with_pygit2(
+    url: str,
+    target_dir: Path,
+    progress_callback: Callable[[float, str], None] | None = None,
+) -> None:
+    import pygit2
+
+    configure_pygit2_ssl()
+
+    class _Callbacks(pygit2.RemoteCallbacks):
+        def transfer_progress(self, stats) -> None:  # type: ignore[no-untyped-def]
+            if progress_callback is None:
+                return
+            total = max(1, int(stats.total_objects))
+            received = int(stats.received_objects)
+            pct = min(0.95, received / total)
+            progress_callback(pct, f"正在下载上游代码对象 ({received}/{total})...")
+
+    if target_dir.exists():
+        shutil.rmtree(target_dir, ignore_errors=True)
+    pygit2.clone_repository(
+        url,
+        str(target_dir),
+        callbacks=_Callbacks(),
+        depth=1,
+    )
+
+
+def ensure_upstream_cloned(
+    upstream_dir: Path,
+    repo_url: str | None = None,
+    progress_callback: Callable[[float, str], None] | None = None,
+) -> Path:
+    """若 upstream/ 不存在则浅克隆纯净上游仓库（优先内置 pygit2 多源回退，无需安装 git/Xcode）。"""
     upstream_dir = Path(upstream_dir).resolve()
     if (upstream_dir / ".git").exists() and (upstream_dir / "src").is_dir():
         ensure_upstream_git_exclude(upstream_dir)
         return upstream_dir
+
     upstream_dir.parent.mkdir(parents=True, exist_ok=True)
+    candidates = (("指定仓库", repo_url),) if repo_url else UPSTREAM_REPO_CANDIDATES
+    errors: list[str] = []
+
+    for name, url in candidates:
+        if progress_callback is not None:
+            progress_callback(0.05, f"正在从 {name} 拉取上游代码仓库...")
+        try:
+            _clone_with_pygit2(url, upstream_dir, progress_callback=progress_callback)
+            ensure_upstream_git_exclude(upstream_dir)
+            if progress_callback is not None:
+                progress_callback(1.0, f"从 {name} 拉取上游代码完成")
+            return upstream_dir
+        except Exception as exc:
+            logger.warning("使用 pygit2 从 %s 拉取失败: %s", name, exc)
+            errors.append(f"{name}: {exc}")
+            if upstream_dir.exists():
+                shutil.rmtree(upstream_dir, ignore_errors=True)
+
+    # 兜底尝试系统 git 二进制
     git = find_git_executable()
-    subprocess.run(
-        [git, "clone", "--depth", "1", repo_url, str(upstream_dir)],
-        check=True,
-    )
-    ensure_upstream_git_exclude(upstream_dir)
-    return upstream_dir
+    if git:
+        for name, url in candidates:
+            try:
+                if progress_callback is not None:
+                    progress_callback(0.1, f"正在使用系统 git 从 {name} 拉取...")
+                subprocess.run(
+                    [git, "clone", "--depth", "1", url, str(upstream_dir)],
+                    check=True,
+                )
+                ensure_upstream_git_exclude(upstream_dir)
+                if progress_callback is not None:
+                    progress_callback(1.0, f"从 {name} 拉取上游代码完成")
+                return upstream_dir
+            except Exception as exc:
+                errors.append(f"{name}(git): {exc}")
+                if upstream_dir.exists():
+                    shutil.rmtree(upstream_dir, ignore_errors=True)
+
+    raise RuntimeError("所有代码源拉取失败: " + "；".join(errors))
 
 
 def _clear_upstream_src_modules(src_dir: Path, pre_modules: set[str]) -> int:
@@ -155,6 +298,7 @@ def sync_upstream_on_startup(
     - 更新成功后清除同步阶段导入的上游模块缓存，本次启动直接生效无需二次重启；
     - 网络不可用或同步异常时仅记录告警并继续使用当前本地版本，不阻塞 GUI 或定时任务启动。
     """
+    configure_pygit2_ssl()
     upstream_path = Path(upstream_dir).resolve()
     env_skip = os.environ.pop(ENV_SKIP_AUTO_UPDATE, "").strip().lower()
     if skip or env_skip in ("1", "true", "yes"):
@@ -165,7 +309,7 @@ def sync_upstream_on_startup(
             return StartupSyncResult("error", False, f"未找到上游源码目录: {upstream_path / 'src'}")
         try:
             logger.info("首次运行，正在拉取上游仓库到 %s ...", upstream_path)
-            ensure_upstream_cloned(upstream_path)
+            ensure_upstream_cloned(upstream_path, progress_callback=progress_callback)
             return StartupSyncResult("cloned", True, f"首次拉取上游仓库完成: {upstream_path}")
         except Exception as exc:
             logger.error("首次拉取上游仓库失败: %s", exc)

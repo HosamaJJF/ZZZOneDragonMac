@@ -12,6 +12,7 @@ from pathlib import Path
 from zzz_mac.config import MacBridgeConfig
 from zzz_mac.patches import apply_runtime_patches
 from zzz_mac.paths import get_locks_dir
+from zzz_mac.plugin_sync import sync_playcover_plugin_if_needed
 from zzz_mac.upstream import sync_upstream_on_startup
 
 logger = logging.getLogger("zzz_mac.headless")
@@ -138,6 +139,9 @@ def run_onedragon_headless(
             active_cfg = cfg or MacBridgeConfig.load()
             if options.address:
                 active_cfg.maatools_address = options.address
+            plugin_res = sync_playcover_plugin_if_needed(active_cfg)
+            if plugin_res.updated:
+                print(f"[桥接插件同步] {plugin_res.message}")
             sync_res = sync_upstream_on_startup(
                 active_cfg.upstream_path,
                 skip=not options.auto_update,

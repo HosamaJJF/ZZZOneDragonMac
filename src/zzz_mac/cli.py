@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
-import subprocess
+import os
 import sys
 import time
 from pathlib import Path
@@ -11,7 +10,6 @@ from pathlib import Path
 from zzz_mac import __version__
 from zzz_mac.bridge_client import BridgeClient
 from zzz_mac.config import (
-    PLAYCOVER_CONTAINER,
     MacBridgeConfig,
     playcover_app_path,
     playcover_user_plugin_path,
@@ -26,6 +24,15 @@ from zzz_mac.headless import HeadlessRunOptions, run_onedragon_headless
 from zzz_mac.maatools import MaaToolsClient
 from zzz_mac.patches import apply_runtime_patches
 from zzz_mac.paths import describe_runtime_layout, is_plugin_sync_needed
+from zzz_mac.plugin_sync import (
+    inspect_macho_platform as _inspect_macho_platform,
+)
+from zzz_mac.plugin_sync import (
+    install_playcover_plugin,
+)
+from zzz_mac.plugin_sync import (
+    parse_vtool_platform as _parse_vtool_platform,  # noqa: F401
+)
 from zzz_mac.scheduler import (
     SchedulerError,
     ScheduleSpec,
@@ -39,7 +46,6 @@ from zzz_mac.scheduler import (
 from zzz_mac.upstream import (
     ensure_upstream_cloned,
     inspect_upstream,
-    sync_upstream_on_startup,
 )
 
 
@@ -49,81 +55,6 @@ def _cmd_sync_upstream(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
     st = inspect_upstream(path)
     print(f"上游仓库已就绪: {path} (HEAD={st.head_short}, clean={st.is_clean})")
     return 0
-
-
-def _find_vtool() -> str | None:
-    candidates = [
-        "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/vtool",
-        "/Library/Developer/CommandLineTools/usr/bin/vtool",
-        shutil.which("vtool") or "",
-    ]
-    for path in candidates:
-        if path and Path(path).is_file():
-            return path
-    try:
-        res = subprocess.run(
-            ["/usr/bin/xcrun", "--find", "vtool"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        found = res.stdout.strip()
-        if found and Path(found).is_file():
-            return found
-    except Exception:
-        pass
-    return None
-
-
-def _parse_vtool_platform(vtool_output: str) -> str | None:
-    for line in vtool_output.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("platform "):
-            return stripped.split(None, 1)[1].strip().upper()
-    return None
-
-
-def _inspect_macho_platform(dylib_path: Path) -> str | None:
-    vtool = _find_vtool()
-    if not vtool or not dylib_path.is_file():
-        return None
-    try:
-        res = subprocess.run(
-            [vtool, "-show-build", str(dylib_path)],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-    except Exception:
-        return None
-    return _parse_vtool_platform(res.stdout)
-
-
-def _ensure_maccatalyst_platform(dylib_path: Path) -> str | None:
-    """确保插件 Mach-O 的 LC_BUILD_VERSION 平台为 MACCATALYST，避免 PlayCover dyld 拒载。"""
-    platform = _inspect_macho_platform(dylib_path)
-    if platform == "MACCATALYST":
-        return platform
-
-    vtool = _find_vtool()
-    if not vtool:
-        return platform
-
-    subprocess.run(
-        [
-            vtool,
-            "-set-build-version",
-            "maccatalyst",
-            "15.0",
-            "18.0",
-            "-replace",
-            "-output",
-            str(dylib_path),
-            str(dylib_path),
-        ],
-        check=True,
-    )
-    return _inspect_macho_platform(dylib_path)
 
 
 def _path_status(path: Path, *, expect_dir: bool = False) -> str:
@@ -258,37 +189,14 @@ def _cmd_doctor(_args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
 
 
 def _cmd_install_plugin(_args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
-    src = cfg.dylib_build_path
-    if not src.is_file():
-        print(f"未找到编译产物 {src}，请先执行 cmake 构建", file=sys.stderr)
+    res = install_playcover_plugin(cfg)
+    if res.status != "synced":
+        print(res.message, file=sys.stderr)
         return 1
-
-    store_dir = PLAYCOVER_CONTAINER / "PlayTools" / "UserPlugins" / cfg.bundle_id
-    app_plugins_dir = playcover_app_path(cfg.bundle_id) / "Frameworks" / "UserPlugins"
-    if not playcover_app_path(cfg.bundle_id).is_dir():
-        print(f"未找到 PlayCover 绝区零应用目录: {playcover_app_path(cfg.bundle_id)}", file=sys.stderr)
-        return 1
-
-    for target_dir in (store_dir, app_plugins_dir):
-        target_dir.mkdir(parents=True, exist_ok=True)
-        dst = target_dir / src.name
-        shutil.copy2(src, dst)
-        platform = _ensure_maccatalyst_platform(dst)
-        if platform and platform != "MACCATALYST":
-            print(
-                f"警告: {dst} 转换后 Mach-O 平台仍为 {platform}，PlayCover 可能无法加载",
-                file=sys.stderr,
-            )
-        subprocess.run(
-            ["/usr/bin/xattr", "-d", "com.apple.quarantine", str(dst)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(dst)], check=True)
-        plat_text = f" [{platform}]" if platform else ""
+    for dst in res.installed_paths:
+        plat = _inspect_macho_platform(dst)
+        plat_text = f" [{plat}]" if plat else ""
         print(f"已安装并签名{plat_text}: {dst}")
-
     print("安装完成，请完全退出并重新启动 PlayCover 中的《绝区零》。")
     return 0
 
@@ -563,27 +471,14 @@ def _cmd_schedule(args: argparse.Namespace, _cfg: MacBridgeConfig) -> int:
 def _cmd_launch(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
     if args.address:
         cfg.maatools_address = args.address
-    sync_res = sync_upstream_on_startup(
-        cfg.upstream_path,
-        skip=bool(args.no_auto_update),
-    )
-    if sync_res.status != "skipped":
-        print(f"[代码自动更新] {sync_res.message}")
-    apply_runtime_patches(cfg, include_gui=True)
 
     import traceback
 
-    from one_dragon.base.config.custom_config import UILanguageEnum
-    from one_dragon.utils import i18_utils
     from PySide6.QtCore import QLocale, Qt
     from PySide6.QtWidgets import QApplication
     from qfluentwidgets import FluentTranslator, Theme, setTheme
-    from zzz_od.context.zzz_context import ZContext
-    from zzz_od.gui.app import AppWindow, CtxInitRunner, _init_error
 
-    if _init_error is not None:
-        print(_init_error, file=sys.stderr)
-        return 1
+    from zzz_mac.bootstrap_ui import run_gui_startup_bootstrap
 
     try:
         QApplication.setHighDpiScaleFactorRoundingPolicy(
@@ -592,18 +487,41 @@ def _cmd_launch(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
         app = QApplication(sys.argv)
         app.setAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings)
 
+        translator = FluentTranslator(
+            QLocale(QLocale.Language.Chinese, QLocale.Country.China)
+        )
+        app.installTranslator(translator)
+
+        outcome = run_gui_startup_bootstrap(
+            cfg,
+            skip_auto_update=bool(args.no_auto_update),
+        )
+        if not outcome.proceed:
+            return 1
+        if outcome.sync_result.status != "skipped":
+            print(f"[代码自动更新] {outcome.sync_result.message}")
+        if outcome.plugin_result.updated:
+            print(f"[桥接插件同步] {outcome.plugin_result.message}")
+
+        apply_runtime_patches(cfg, include_gui=True)
+
+        from one_dragon.base.config.custom_config import UILanguageEnum
+        from one_dragon.utils import i18_utils
+        from zzz_od.context.zzz_context import ZContext
+        from zzz_od.gui.app import AppWindow, CtxInitRunner, _init_error
+
+        if _init_error is not None:
+            print(_init_error, file=sys.stderr)
+            return 1
+
         ctx = ZContext()
         if ctx.custom_config.ui_language == UILanguageEnum.AUTO.value.value:
             i18_utils.detect_and_set_default_language()
         else:
             i18_utils.update_default_lang(ctx.custom_config.ui_language)
 
-        translator = None
-        if i18_utils.get_default_lang() == "zh":
-            translator = FluentTranslator(
-                QLocale(QLocale.Language.Chinese, QLocale.Country.China)
-            )
-            app.installTranslator(translator)
+        if i18_utils.get_default_lang() != "zh":
+            app.removeTranslator(translator)
 
         setTheme(Theme[ctx.custom_config.theme.upper()])
 
@@ -611,10 +529,19 @@ def _cmd_launch(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
         window.show()
         window.activateWindow()
 
+        if os.environ.get("ZZZ_MAC_GUI_SMOKE_EXIT") == "1":
+            ctx.init_controller()
+            app.processEvents()
+            window.close()
+            ctx.after_app_shutdown()
+            return 0
+
         init_runner = CtxInitRunner(ctx, window)
         init_runner.start()
 
         quit_code = app.exec()
+        if ctx.controller is None:
+            ctx.init_controller()
         ctx.after_app_shutdown()
         return int(quit_code)
     except Exception:

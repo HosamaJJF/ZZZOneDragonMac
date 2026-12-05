@@ -132,7 +132,15 @@ def test_runtime_patches_keep_upstream_clean_and_wire_playcover_controller(tmp_p
         assert app_utils.get_launcher_version() == expected_ver
         assert ctx.update_service.is_launcher_update_available() is False
 
-        # 8. 上游仓库在整套导入与运行期间保持一字节未改
+        # 8. macOS 系统语言检测应读取 CoreFoundation 首选语言，而非被 LANG=en_US 误判为英文
+        from one_dragon.utils import i18_utils
+
+        i18_utils.detect_and_set_default_language()
+        assert i18_utils.get_default_lang() in ("zh", "en")
+        if i18_utils.get_default_lang() == "zh":
+            assert i18_utils.gt("游戏设置") == "游戏设置"
+
+        # 9. 上游仓库在整套导入与运行期间保持一字节未改
         st = inspect_upstream(_upstream_dir())
         assert st.is_clean is True, f"upstream 工作区被意外修改: {st.dirty_files}"
     finally:

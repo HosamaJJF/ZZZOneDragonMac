@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ctypes
+import locale
 import logging
 import os
 import platform
@@ -31,6 +33,67 @@ def attach_upstream_path(upstream_dir: Path) -> Path:
     if src_str not in sys.path:
         sys.path.insert(0, src_str)
     return upstream_dir
+
+
+def _detect_macos_preferred_languages() -> list[str]:
+    """通过 CoreFoundation 读取 macOS 系统首选语言列表（不受终端 LANG=en_US 影响）。"""
+    if platform.system() != "Darwin":
+        return []
+    try:
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cf.CFLocaleCopyPreferredLanguages.restype = ctypes.c_void_p
+        cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+        cf.CFArrayGetCount.restype = ctypes.c_long
+        cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+        cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+        cf.CFStringGetCString.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_long,
+            ctypes.c_uint32,
+        ]
+        cf.CFStringGetCString.restype = ctypes.c_bool
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+
+        arr = cf.CFLocaleCopyPreferredLanguages()
+        if not arr:
+            return []
+        try:
+            count = cf.CFArrayGetCount(arr)
+            langs: list[str] = []
+            buf = ctypes.create_string_buffer(128)
+            k_cf_string_encoding_utf8 = 0x08000100
+            for idx in range(count):
+                item = cf.CFArrayGetValueAtIndex(arr, idx)
+                if item and cf.CFStringGetCString(item, buf, 128, k_cf_string_encoding_utf8):
+                    langs.append(buf.value.decode("utf-8", errors="ignore"))
+            return langs
+        finally:
+            cf.CFRelease(arr)
+    except Exception:
+        return []
+
+
+def _patch_i18n() -> None:
+    """修复 macOS 下 locale.getdefaultlocale() 常返回 en_US/None 导致界面误切英文的问题。"""
+    from one_dragon.utils import i18_utils
+
+    def mac_detect_language() -> str:
+        preferred = _detect_macos_preferred_languages()
+        if preferred:
+            primary = preferred[0].lower()
+            return "zh" if primary.startswith("zh") else "en"
+        try:
+            sys_locale = locale.getlocale()[0]
+            if sys_locale and sys_locale.lower().startswith("zh"):
+                return "zh"
+            if sys_locale:
+                return "en"
+        except Exception:
+            pass
+        return "zh"
+
+    i18_utils.detect_language = mac_detect_language
 
 
 def _patch_cmd_utils() -> None:
@@ -536,6 +599,7 @@ def apply_runtime_patches(
 
     os_utils.set_work_dir(upstream_dir)
 
+    _patch_i18n()
     _patch_cmd_utils()
     _patch_app_utils()
     _patch_update_service()

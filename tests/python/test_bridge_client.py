@@ -14,8 +14,15 @@ from zzz_mac.bridge_client import BridgeClient, BridgeError
 
 
 class FakeBridgeServer:
-    def __init__(self, endpoint_path: Path, token: str = "secret-token") -> None:
+    def __init__(
+        self,
+        endpoint_path: Path,
+        token: str = "secret-token",
+        *,
+        desktop_ready: bool = True,
+    ) -> None:
         self.token = token
+        self.desktop_ready = desktop_ready
         self.commands: list[dict[str, Any]] = []
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -69,22 +76,39 @@ class FakeBridgeServer:
                     if hello.get("op") != "hello" or hello.get("token") != self.token:
                         self._send(conn, {"ok": False, "error": "auth failed"})
                         continue
-                    self._send(
-                        conn,
-                        {
-                            "ok": True,
-                            "plugin": "ZZZPlayCoverBridge",
-                            "pid": os.getpid(),
-                            "gamepad": {"attached": True, "profile": "xbox"},
-                            "window": {"pixel_width": 1920, "pixel_height": 1080, "native_app_active": True},
+                    status_payload = {
+                        "ok": True,
+                        "plugin": "ZZZPlayCoverBridge",
+                        "version": "0.2.0",
+                        "pid": os.getpid(),
+                        "gamepad": {"attached": True, "profile": "xbox"},
+                        "desktop": {
+                            "enabled": True,
+                            "ready": self.desktop_ready,
+                            "state": "ready" if self.desktop_ready else "connecting_il2cpp",
+                            "render_width": 1920,
+                            "render_height": 1080,
+                            "cursor_lock_state": "none",
                         },
-                    )
+                        "window": {
+                            "pixel_width": 1920,
+                            "pixel_height": 1080,
+                            "ui_width": 1247,
+                            "ui_height": 702,
+                            "ui_scale": 2,
+                            "ui_native_scale": 1.54,
+                            "native_app_active": True,
+                        },
+                    }
+                    self._send(conn, status_payload)
                     while not self._stop.is_set():
                         length = struct.unpack("!I", self._recv_exact(conn, 4))[0]
                         req = json.loads(self._recv_exact(conn, length))
                         self.commands.append(req)
                         op = req.get("op")
-                        if op == "window_resize":
+                        if op == "status":
+                            self._send(conn, status_payload)
+                        elif op == "window_resize":
                             self._send(
                                 conn,
                                 {
@@ -116,6 +140,13 @@ def test_bridge_client_rpc_and_window_align(tmp_path: Path) -> None:
         client.set_key("xbox_a", True)
         client.set_key("xbox_a", False)
         client.set_stick("right", 0.5, -0.25)
+        client.set_desktop_key("f", True)
+        client.set_desktop_key("f", False)
+        client.mouse_move(0.5, 0.25)
+        client.mouse_button(0, True, nx=0.5, ny=0.25)
+        client.mouse_button(0, False, nx=0.5, ny=0.25)
+        client.mouse_delta(30.0, -10.0)
+        client.mouse_scroll(0.0, -3.0, nx=0.5, ny=0.5)
         res = client.align_window(1920, 1080, lock_aspect=True, lock_size=True)
         assert res["expected_pixel_width"] == 1920
         client.end()
@@ -124,7 +155,21 @@ def test_bridge_client_rpc_and_window_align(tmp_path: Path) -> None:
         srv.close()
 
     ops = [c["op"] for c in srv.commands if c["op"] != "ping"]
-    assert ops == ["begin", "gamepad_key", "gamepad_key", "gamepad_stick", "window_resize", "end"]
+    assert ops == [
+        "begin",
+        "gamepad_key",
+        "gamepad_key",
+        "gamepad_stick",
+        "key",
+        "key",
+        "mouse_move",
+        "mouse_button",
+        "mouse_button",
+        "mouse_delta",
+        "mouse_scroll",
+        "window_resize",
+        "end",
+    ]
 
 
 def test_bridge_client_rejects_dead_pid(tmp_path: Path) -> None:

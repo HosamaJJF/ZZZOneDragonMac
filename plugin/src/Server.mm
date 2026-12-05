@@ -1,5 +1,6 @@
 #include "Server.h"
 
+#include "DesktopInput.h"
 #include "GamepadState.h"
 #include "VirtualGamepad.h"
 #include "WindowController.h"
@@ -132,6 +133,14 @@ bool OptionalBool(NSDictionary* request, NSString* name, bool fallback)
     return [item boolValue];
 }
 
+bool OptionalNumber(NSDictionary* request, NSString* name, double min_val, double max_val, double* out)
+{
+    id item = request[name];
+    if (!item || item == NSNull.null) return false;
+    *out = RequireNumber(request, name, min_val, max_val);
+    return true;
+}
+
 std::string RequireString(NSDictionary* request, NSString* name)
 {
     id item = request[name];
@@ -213,30 +222,87 @@ NSDictionary* transport::ExecuteCommand(NSDictionary* request)
         const std::string op = RequireString(request, @"op");
         auto& gamepad = GetVirtualGamepad();
         auto& window = GetWindowController();
+        auto& desktop = GetDesktopInput();
 
         if (op == "status") {
             return @{
                 @"ok": @YES,
                 @"protocol": @1,
                 @"plugin": @"ZZZPlayCoverBridge",
-                @"version": @"0.1.0",
+                @"version": @"0.2.0",
                 @"pid": @(getpid()),
                 @"bundle_id": NSBundle.mainBundle.bundleIdentifier ?: @"",
                 @"automation": @(g_automation_active.load()),
                 @"gamepad": gamepad.statusDictionary(),
                 @"window": window.statusDictionary(),
+                @"desktop": desktop.statusDictionary(),
             };
         }
         if (op == "begin") {
             if (!gamepad.attached()) gamepad.attach(gamepad.profile());
             gamepad.reset();
+            desktop.resetAll();
+            desktop.setAutomationActive(true);
             g_automation_active.store(true);
             return @{ @"ok": @YES, @"automation": @YES };
         }
         if (op == "end") {
             gamepad.reset();
+            desktop.setAutomationActive(false);
             g_automation_active.store(false);
             return @{ @"ok": @YES, @"automation": @NO };
+        }
+        if (op == "key") {
+            const std::string key = RequireString(request, @"key");
+            const bool down = RequireBool(request, @"down");
+            std::string err;
+            if (!desktop.setKey(key, down, &err)) return Error(err);
+            return @{ @"ok": @YES };
+        }
+        if (op == "mouse_move") {
+            const double nx = RequireNumber(request, @"nx", 0.0, 1.0);
+            const double ny = RequireNumber(request, @"ny", 0.0, 1.0);
+            std::string err;
+            if (!desktop.setMousePositionNormalized(nx, ny, &err)) return Error(err);
+            return @{ @"ok": @YES };
+        }
+        if (op == "mouse_button") {
+            const int button = static_cast<int>(RequireNumber(request, @"button", 0.0, 4.0));
+            const bool down = RequireBool(request, @"down");
+            double nx = 0.0;
+            double ny = 0.0;
+            const bool has_nx = OptionalNumber(request, @"nx", 0.0, 1.0, &nx);
+            const bool has_ny = OptionalNumber(request, @"ny", 0.0, 1.0, &ny);
+            if (has_nx != has_ny) return Error("nx and ny must be provided together");
+            std::string err;
+            if (!desktop.setMouseButton(button, down, has_nx && has_ny, nx, ny, &err)) return Error(err);
+            return @{ @"ok": @YES };
+        }
+        if (op == "mouse_delta") {
+            const double dx = RequireNumber(request, @"dx", -10000.0, 10000.0);
+            const double dy = RequireNumber(request, @"dy", -10000.0, 10000.0);
+            std::string err;
+            if (!desktop.moveMouseDelta(dx, dy, &err)) return Error(err);
+            return @{ @"ok": @YES };
+        }
+        if (op == "mouse_scroll") {
+            double dx = 0.0;
+            double dy = 0.0;
+            OptionalNumber(request, @"dx", -1000.0, 1000.0, &dx);
+            OptionalNumber(request, @"dy", -1000.0, 1000.0, &dy);
+            double nx = 0.0;
+            double ny = 0.0;
+            const bool has_nx = OptionalNumber(request, @"nx", 0.0, 1.0, &nx);
+            const bool has_ny = OptionalNumber(request, @"ny", 0.0, 1.0, &ny);
+            if (has_nx != has_ny) return Error("nx and ny must be provided together");
+            std::string err;
+            if (!desktop.scrollMouse(dx, dy, has_nx && has_ny, nx, ny, &err)) return Error(err);
+            return @{ @"ok": @YES };
+        }
+        if (op == "input_reset") {
+            gamepad.reset();
+            desktop.resetAll();
+            return @{ @"ok": @YES };
         }
         if (op == "gamepad_profile") {
             const auto parsed = ParseProfile(RequireString(request, @"profile"));
@@ -337,6 +403,7 @@ void transport::HandleClient(int fd, NSString* token)
 
     dispatch_async(dispatch_get_main_queue(), ^{
         GetVirtualGamepad().reset();
+        GetDesktopInput().setAutomationActive(false);
         g_automation_active.store(false);
         g_session_claimed.store(false);
     });

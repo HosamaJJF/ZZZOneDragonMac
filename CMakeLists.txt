@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(ZZZPlayCoverBridge VERSION 0.1.0 LANGUAGES CXX OBJCXX)
+project(ZZZPlayCoverBridge VERSION 0.2.0 LANGUAGES CXX OBJCXX)
 
 if(NOT APPLE)
     message(FATAL_ERROR "ZZZPlayCoverBridge requires macOS and the Xcode SDK")
@@ -15,6 +15,31 @@ else()
         COMMAND_ERROR_IS_FATAL ANY
     )
 endif()
+
+if(DEFINED ZZZ_IPHONEOS_SDK AND EXISTS "${ZZZ_IPHONEOS_SDK}")
+    set(ZZZ_IOS_SDK "${ZZZ_IPHONEOS_SDK}")
+else()
+    execute_process(
+        COMMAND xcrun --sdk iphoneos --show-sdk-path
+        OUTPUT_VARIABLE ZZZ_IOS_SDK
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        COMMAND_ERROR_IS_FATAL ANY
+    )
+endif()
+
+function(configure_ios_plugin target)
+    target_compile_features(${target} PRIVATE cxx_std_20)
+    target_compile_options(${target} PRIVATE
+        -arch arm64
+        -mios-version-min=15.0
+        -isysroot "${ZZZ_IOS_SDK}"
+        -fvisibility=hidden
+        -fno-common
+    )
+    set_target_properties(${target} PROPERTIES
+        OSX_ARCHITECTURES arm64
+    )
+endfunction()
 
 function(configure_catalyst target)
     target_compile_features(${target} PRIVATE cxx_std_20)
@@ -41,16 +66,90 @@ function(configure_catalyst target)
     )
 endfunction()
 
+# UnideskInput（MIT）精简 ZZZ PC 模式与 Unity InputSystem/Legacy 输入适配库（iOS arm64）
+set(UNIDESK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/unideskinput")
+set(UNIDESK_SOURCES
+    "${UNIDESK_DIR}/src/games/game.cpp"
+    "${UNIDESK_DIR}/src/games/game_registry.cpp"
+    "${UNIDESK_DIR}/src/games/default/default_game.cpp"
+    "${UNIDESK_DIR}/src/games/zzz/zzz_game.cpp"
+    "${UNIDESK_DIR}/src/input/UnityView+Swizzling.mm"
+    "${UNIDESK_DIR}/src/input/cursor.mm"
+    "${UNIDESK_DIR}/src/input/input_manager.cpp"
+    "${UNIDESK_DIR}/src/input/handler/input_system_input_handler.cpp"
+    "${UNIDESK_DIR}/src/input/handler/legacy_input_handler.cpp"
+    "${UNIDESK_DIR}/src/input/handler/mouse_to_touch_input_handler.cpp"
+    "${UNIDESK_DIR}/src/input/source/input_source.cpp"
+    "${UNIDESK_DIR}/src/input/source/keyboard_input_source.mm"
+    "${UNIDESK_DIR}/src/input/source/mouse_input_source.mm"
+    "${UNIDESK_DIR}/src/input/source/mouse_position_provider.mm"
+    "${UNIDESK_DIR}/src/input/source/mouse_scroll_input_source.mm"
+    "${UNIDESK_DIR}/src/settings/plugin_settings.mm"
+    "${UNIDESK_DIR}/src/settings/plugin_settings_strings.mm"
+    "${UNIDESK_DIR}/src/settings/plugin_settings_ui.mm"
+    "${UNIDESK_DIR}/src/utils/assemble_utils.cpp"
+    "${UNIDESK_DIR}/src/utils/log.mm"
+    "${UNIDESK_DIR}/src/utils/memory_utils.cpp"
+    "${UNIDESK_DIR}/src/utils/platform_utils.mm"
+    "${UNIDESK_DIR}/src/utils/task_utils.cpp"
+    "${UNIDESK_DIR}/src/utils/unity_utils.cpp"
+)
+
+add_library(unidesk_zzz OBJECT ${UNIDESK_SOURCES})
+target_include_directories(unidesk_zzz PUBLIC
+    "${UNIDESK_DIR}/include"
+    "${UNIDESK_DIR}/src"
+)
+configure_ios_plugin(unidesk_zzz)
+target_compile_options(unidesk_zzz PRIVATE
+    $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
+    -Wno-unused-parameter
+    -Wno-sign-compare
+)
+
+# PlayCover 绝区零进程内插件（iOS arm64，同时提供 PC 键鼠 UI、虚拟手柄与动态分辨率对齐）
 add_library(ZZZPlayCoverBridge SHARED
     plugin/src/GamepadState.cpp
     plugin/src/WindowGeometry.cpp
+    plugin/src/KeyMapping.cpp
     plugin/src/VirtualGamepad.mm
     plugin/src/WindowController.mm
+    plugin/src/DesktopInput.mm
     plugin/src/Server.mm
     plugin/src/Plugin.mm
+    $<TARGET_OBJECTS:unidesk_zzz>
 )
-target_include_directories(ZZZPlayCoverBridge PRIVATE plugin/src)
-configure_catalyst(ZZZPlayCoverBridge)
+target_include_directories(ZZZPlayCoverBridge PRIVATE
+    plugin/src
+    "${UNIDESK_DIR}/include"
+    "${UNIDESK_DIR}/src"
+)
+target_compile_definitions(ZZZPlayCoverBridge PRIVATE ZZZ_ENABLE_UNIDESK=1)
+configure_ios_plugin(ZZZPlayCoverBridge)
+target_compile_options(ZZZPlayCoverBridge PRIVATE
+    $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>
+    -Wall -Wextra -Werror
+)
+target_link_options(ZZZPlayCoverBridge PRIVATE
+    -arch arm64
+    -mios-version-min=15.0
+    -isysroot "${ZZZ_IOS_SDK}"
+    -fobjc-link-runtime
+    -Wl,-dead_strip
+    "SHELL:-framework Foundation"
+    "SHELL:-framework UIKit"
+    "SHELL:-framework GameController"
+    "SHELL:-framework QuartzCore"
+    "SHELL:-framework CoreGraphics"
+)
+# 链接顺序要求：游戏库 libil2cpp_zzz.a 在前，核心库 libil2cpp_core.a 在后。
+target_link_libraries(ZZZPlayCoverBridge PRIVATE
+    "${UNIDESK_DIR}/lib/libil2cpp_zzz.a"
+    "${UNIDESK_DIR}/lib/libil2cpp_core.a"
+)
+set_target_properties(ZZZPlayCoverBridge PROPERTIES
+    INSTALL_NAME_DIR "@rpath"
+)
 
 add_custom_command(TARGET ZZZPlayCoverBridge POST_BUILD
     COMMAND /usr/bin/codesign --force --sign - "$<TARGET_FILE:ZZZPlayCoverBridge>"
@@ -81,6 +180,17 @@ if(BUILD_TESTING)
     set_target_properties(window_geometry_test PROPERTIES OSX_ARCHITECTURES arm64)
     add_test(NAME window_geometry COMMAND window_geometry_test)
 
+    add_executable(key_mapping_test
+        tests/cpp/key_mapping_test.cpp
+        plugin/src/KeyMapping.cpp
+    )
+    target_include_directories(key_mapping_test PRIVATE plugin/src)
+    target_compile_features(key_mapping_test PRIVATE cxx_std_20)
+    target_compile_options(key_mapping_test PRIVATE -isysroot "${ZZZ_SDK}" -Wall -Wextra -Werror -UNDEBUG)
+    target_link_options(key_mapping_test PRIVATE -isysroot "${ZZZ_SDK}")
+    set_target_properties(key_mapping_test PROPERTIES OSX_ARCHITECTURES arm64)
+    add_test(NAME key_mapping COMMAND key_mapping_test)
+
     add_executable(virtual_gamepad_test
         tests/cpp/virtual_gamepad_test.mm
         plugin/src/GamepadState.cpp
@@ -95,11 +205,14 @@ if(BUILD_TESTING)
         tests/cpp/server_test.mm
         plugin/src/GamepadState.cpp
         plugin/src/WindowGeometry.cpp
+        plugin/src/KeyMapping.cpp
         plugin/src/VirtualGamepad.mm
         plugin/src/WindowController.mm
+        plugin/src/DesktopInput.mm
         plugin/src/Server.mm
     )
     target_include_directories(bridge_server_test PRIVATE plugin/src)
+    target_compile_definitions(bridge_server_test PRIVATE ZZZ_ENABLE_UNIDESK=0)
     configure_catalyst(bridge_server_test)
     target_compile_options(bridge_server_test PRIVATE -UNDEBUG)
     add_test(NAME bridge_server COMMAND bridge_server_test)

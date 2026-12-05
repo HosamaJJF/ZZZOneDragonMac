@@ -115,6 +115,33 @@ class PlayCoverGameWindow:
         target = rect or self.standard_game_rect
         return 0 <= s_pos.x < target.width and 0 <= s_pos.y < target.height
 
+    def get_normalized_pos(self, game_pos: Point) -> tuple[float, float] | None:
+        if not self.is_valid_game_pos(game_pos, self.standard_game_rect):
+            return None
+        return (
+            float(game_pos.x) / float(self.standard_width),
+            float(game_pos.y) / float(self.standard_height),
+        )
+
+    def get_maatools_touch_pos(self, game_pos: Point) -> Point | None:
+        """将标准 1920×1080 坐标映射到 MaaTools TUCH 坐标系（兼容可调整大小模式）。"""
+        norm = self.get_normalized_pos(game_pos)
+        if norm is None:
+            return None
+        nx, ny = norm
+        Point, _ = self._geometry_types()
+        if self.bridge is not None and self.bridge.connected:
+            win = self.bridge.last_status.get("window", {})
+            ui_w = float(win.get("ui_width") or 0.0)
+            ui_h = float(win.get("ui_height") or 0.0)
+            native_scale = float(win.get("ui_native_scale") or win.get("ui_scale") or 0.0)
+            if ui_w > 0 and ui_h > 0 and native_scale > 0:
+                return Point(
+                    int(round(nx * ui_w * native_scale)),
+                    int(round(ny * ui_h * native_scale)),
+                )
+        return self.get_scaled_game_pos(game_pos)
+
     def get_scaled_game_pos(self, game_pos: Point) -> Point | None:
         rect = self.win_rect
         if rect is None or not self.is_valid_game_pos(game_pos, self.standard_game_rect):

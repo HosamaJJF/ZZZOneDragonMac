@@ -148,6 +148,7 @@ NSDictionary* WindowController::statusDictionary() const
     UIWindow* ui_window = FindPrimaryUIWindow();
     const CGRect ui_bounds = ui_window ? ui_window.bounds : CGRectZero;
     const double ui_scale = ui_window && ui_window.screen ? ui_window.screen.scale : 0.0;
+    const double ui_native_scale = ui_window && ui_window.screen ? ui_window.screen.nativeScale : 0.0;
 
     return @{
         @"window_found": @(m.found),
@@ -164,6 +165,7 @@ NSDictionary* WindowController::statusDictionary() const
         @"ui_width": @(ui_bounds.size.width),
         @"ui_height": @(ui_bounds.size.height),
         @"ui_scale": @(ui_scale),
+        @"ui_native_scale": @(ui_native_scale),
         @"native_app_active": NativeAppActiveValue(),
         @"size_locked": @(size_locked_),
         @"aspect_locked": @(aspect_locked_),

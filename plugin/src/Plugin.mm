@@ -1,3 +1,4 @@
+#include "DesktopInput.h"
 #include "Server.h"
 #include "VirtualGamepad.h"
 
@@ -28,8 +29,9 @@ __attribute__((constructor)) static void ZZZPlayCoverBridgeLoad()
             return;
         }
 
-        // 在游戏初始化前先安装 GameController hook，确保 Unity 枚举控制器时可见。
+        // 在游戏初始化前先安装 GameController hook，启动 Unidesk PC 模式与本地 RPC 服务。
         zzzbridge::GetVirtualGamepad().installHooks();
+        zzzbridge::GetDesktopInput().start();
         zzzbridge::StartServer();
 
         dispatch_async(dispatch_get_main_queue(), ^{

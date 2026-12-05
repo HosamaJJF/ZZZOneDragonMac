@@ -89,6 +89,7 @@ class MacBridgeConfig:
 
     bundle_id: str = ""
     maatools_address: str = ""
+    input_mode: str = "pc"
     gamepad_profile: str = "xbox"
     auto_align_window: bool = True
     target_width: int = 1920
@@ -105,6 +106,8 @@ class MacBridgeConfig:
             self.bundle_id = detect_installed_bundle_id()
         if not self.maatools_address:
             self.maatools_address = detect_maatools_address(self.bundle_id)
+        if self.input_mode not in ("pc", "hybrid", "touch"):
+            self.input_mode = "pc"
         if self.gamepad_profile not in ("xbox", "ds4"):
             self.gamepad_profile = "xbox"
         if self.resize_mode not in ("physical", "logical"):

@@ -9,8 +9,9 @@
 1. **纯净上游 + 外置适配层 (`src/zzz_mac/`)**
    - 上游 `ZenlessZoneZero-OneDragon` 完整存放在 `upstream/` 中，不修改其任何磁盘文件，保留原版 PySide6 界面与自带的 Git 一键更新能力。
    - 启动时在内存中挂载 Windows 模块桩（`win32_shims.py`）与控制器替换（`patches.py`），将控制层切换为 `ZPlayCoverController`。
-2. **PlayCover 进程内插件 (`plugin/src/` → `build/libZZZPlayCoverBridge.dylib`)**
-   - **虚拟手柄注入**：基于 Apple `GameController.framework`（`GCController` / `GCExtendedGamepad`）在进程内注册虚拟 Xbox / DS4 控制器并启用后台事件，通过本机 Token 鉴权 TCP 协议接收 Python 端发送的按键、扳机与双摇杆指令，断连自动释放全部按键。
+2. **PlayCover 进程内插件 (`plugin/src/` + `third_party/unideskinput/` → `build/libZZZPlayCoverBridge.dylib`)**
+   - **PC 键鼠 UI 与后台原生键鼠输入（基于 MIT 协议的 [UnideskInput](https://github.com/viatearz/UnideskInput)）**：解锁 iOS 版《绝区零》内置的「键鼠」PC UI 与键位设置，向 Unity New Input System（`Mouse` / `Keyboard` `StateEvent`）、Legacy `Input` 与 `MouseToTouch` 直接注入后台鼠标移动、点击（含大世界 `LeftAlt` 解锁光标）、拖拽、滚轮、相对转向与键盘按键，且在自动化执行时自动隔离物理键鼠，断连或任务结束自动松开所有按键。
+   - **虚拟手柄注入**：保留 Apple `GameController.framework`（`GCController` / `GCExtendedGamepad`）虚拟 Xbox / DS4 控制器能力，可在 `config/mac_bridge.yml` 切换 `input_mode: hybrid`。
    - **动态分辨率窗口精确对齐**：针对《绝区零》新版适配动态窗口（`SceneDelegate` / `UIRequiresFullScreen=false`）导致 PlayCover 固定分辨率画面与窗口大小不一致的问题——在 PlayCover 中保持**可调整大小（16:9）**，由插件直接调用宿主 `NSWindow` 的 `setContentSize:` 与 `setContentAspectRatio:`，按当前显示器 `backingScaleFactor` 精确把内容区对齐到 `1920×1080` 物理像素（并支持锁定/解锁尺寸防止误拖）。
 3. **画面读取与后台触控 (`src/zzz_mac/maatools.py`)**
    - 接入带 `MaaTools` 的社区版 [PlayCover](https://github.com/hguandl/PlayCover/releases)：通过 `SCRN` 获取 RGBA 帧并转为上游所需的 RGB 1920×1080 图像，同时用 `TUCH` 发送后台精确坐标点击与拖拽，用 `TERM` 关闭游戏。
@@ -42,12 +43,12 @@ ctest --test-dir build --output-on-failure
    - **画面 / 分辨率**：选择 **可调整大小（Resizable）**，比例选择 **16:9**（避免固定分辨率导致画面比窗口大或小）。
    - **杂项**：开启 **MaaTools**（记下端口，默认如 `1717`），并运行 `uv run zzz-mac install-plugin`（或在 PlayCover 杂项中手动添加 `build/libZZZPlayCoverBridge.dylib` 为自定义插件）。
    - **键位映射**：建议关闭“启用键盘映射布局”，避免拦截输入。
-2. 启动游戏，进入游戏内 **设置 → 输入**，将 UI 布局切换为 **手柄**（插件就绪后会向游戏注册虚拟手柄）。
+2. 启动游戏，进入游戏内 **设置 → 输入**，将 UI 布局切换为 **键鼠**（由插件自动解锁，与上游 PC 一条龙模板 100% 一致；如之前切到了手柄，请先用手柄进设置改回「键鼠」）。
 
 ### 3. 诊断、窗口对齐与启动
 
 ```bash
-# 检查 PlayCover、插件、MaaTools 与上游仓库状态
+# 检查 PlayCover、插件（含 PC 键鼠就绪状态）、MaaTools 与上游仓库状态
 uv run zzz-mac doctor
 
 # 一键将可调整大小的绝区零窗口内容区精确对齐到 1920×1080 物理像素并锁定 16:9
@@ -55,6 +56,9 @@ uv run zzz-mac align-window --width 1920 --height 1080 --lock-size
 
 # 抓取一帧并测试 MaaTools 延迟与分辨率
 uv run zzz-mac poc-capture
+
+# 测试后台 PC 键鼠模式状态与点击/按键（例如在菜单页后台点击「邮件」）
+uv run zzz-mac probe-desktop --click 554 975
 
 # 测试虚拟手柄插件状态与测试按键
 uv run zzz-mac probe-gamepad

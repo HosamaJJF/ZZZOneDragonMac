@@ -86,9 +86,9 @@ void DesktopInput::start()
 #if defined(ZZZ_ENABLE_UNIDESK) && ZZZ_ENABLE_UNIDESK
     g_init_state.store(static_cast<int>(InitState::ConnectingIl2Cpp));
     unideskinput::TaskUtils::RunInBackground([]() {
-        constexpr int kMaxConnectAttempts = 120;
+        constexpr int kMaxConnectAttempts = 300;
         constexpr float kWaitConnectInterval = 0.1f;
-        constexpr float kWaitInitInterval = 1.0f;
+        constexpr float kWaitInitInterval = 0.1f;
 
         static std::unique_ptr<unideskinput::Game> game =
             unideskinput::GameRegistry::CreateCurrentGame();

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -31,6 +32,7 @@ def test_runtime_patches_keep_upstream_clean_and_wire_playcover_controller(tmp_p
         gamepad_profile="xbox",
         auto_align_window=True,
         upstream_dir=str(_upstream_dir()),
+        config_path=tmp_path / "mac_bridge.yml",
     )
     apply_runtime_patches(cfg, include_gui=False)
 
@@ -103,7 +105,33 @@ def test_runtime_patches_keep_upstream_clean_and_wire_playcover_controller(tmp_p
         )
         assert (TOUCH_PHASE_BEGAN, expected_tx, expected_ty) in maatools_srv.touches
 
-        # 6. 上游仓库在整套导入与运行期间保持一字节未改
+        # 6. 任务停止事件应自动调用 bridge.end() 释放按键并断开独占连接
+        from one_dragon.base.operation.application.application_run_context import (
+            ApplicationRunContextStateEventEnum,
+        )
+
+        ctx.run_context.event_bus.dispatch_event(ApplicationRunContextStateEventEnum.STOP, None)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and (
+            ctrl.bridge.connected or not any(c.get("op") == "end" for c in bridge_srv.commands)
+        ):
+            time.sleep(0.01)
+        assert any(c.get("op") == "end" for c in bridge_srv.commands)
+        assert ctrl.bridge.connected is False
+
+        # 7. 启动器版本应自动跟随官方正式发布版 tag，不再提示下载 Windows .exe 启动器
+        from one_dragon.utils import app_utils
+
+        ctx.git_service.get_latest_tag = lambda: ("v9.8.7", "v9.9.0-beta.1")
+        ctx.update_service._launcher_version_cache.clear()
+        info = ctx.update_service.get_launcher_version_info("launcher")
+        assert info == ("v9.8.7", "v9.8.7", "v9.9.0-beta.1")
+        assert app_utils.get_launcher_version() == "v9.8.7"
+        assert ctx.update_service.is_launcher_update_available() is False
+        reloaded_cfg = MacBridgeConfig.load(tmp_path / "mac_bridge.yml")
+        assert reloaded_cfg.launcher_version == "v9.8.7"
+
+        # 8. 上游仓库在整套导入与运行期间保持一字节未改
         st = inspect_upstream(_upstream_dir())
         assert st.is_clean is True, f"upstream 工作区被意外修改: {st.dirty_files}"
     finally:
@@ -114,12 +142,13 @@ def test_runtime_patches_keep_upstream_clean_and_wire_playcover_controller(tmp_p
 
 
 @pytest.mark.skipif(not (_upstream_dir() / "src").is_dir(), reason="upstream/ 尚未拉取")
-def test_gui_patch_and_overlay_disabled_offscreen() -> None:
+def test_gui_patch_and_overlay_disabled_offscreen(tmp_path: Path) -> None:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     cfg = MacBridgeConfig(
         bundle_id="com.miHoYo.Nap",
         maatools_address="127.0.0.1:1717",
         upstream_dir=str(_upstream_dir()),
+        config_path=tmp_path / "mac_bridge.yml",
     )
     apply_runtime_patches(cfg, include_gui=True)
 

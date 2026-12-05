@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import plistlib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -100,6 +100,8 @@ class MacBridgeConfig:
     enable_global_hotkeys: bool = False
     use_coreml_onnx: bool = False
     upstream_dir: str = ""
+    launcher_version: str = ""
+    config_path: Path | None = field(default=None, repr=False, compare=False)
 
     def resolve_defaults(self) -> MacBridgeConfig:
         if not self.bundle_id:
@@ -136,15 +138,18 @@ class MacBridgeConfig:
             loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 raw = loaded
-        valid_fields = {f for f in cls.__dataclass_fields__ if f in raw}
-        cfg = cls(**{k: raw[k] for k in valid_fields})
+        valid_fields = {
+            f for f in cls.__dataclass_fields__ if f in raw and f != "config_path"
+        }
+        cfg = cls(**{k: raw[k] for k in valid_fields}, config_path=cfg_path)
         return cfg.resolve_defaults()
 
     def save(self, path: Path | None = None) -> Path:
-        cfg_path = path or get_config_path()
+        cfg_path = path or self.config_path or get_config_path()
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {k: v for k, v in asdict(self).items() if k != "config_path"}
         cfg_path.write_text(
-            yaml.safe_dump(asdict(self), allow_unicode=True, sort_keys=False),
+            yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
             encoding="utf-8",
         )
         return cfg_path

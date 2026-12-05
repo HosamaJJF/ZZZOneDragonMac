@@ -36,7 +36,11 @@ from zzz_mac.scheduler import (
     kickstart_launch_agent,
     remove_launch_agent,
 )
-from zzz_mac.upstream import ensure_upstream_cloned, inspect_upstream
+from zzz_mac.upstream import (
+    ensure_upstream_cloned,
+    inspect_upstream,
+    sync_upstream_on_startup,
+)
 
 
 def _cmd_sync_upstream(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
@@ -490,6 +494,7 @@ def _cmd_run_onedragon(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
         address=args.address or "",
         use_lock=not bool(args.no_lock),
         keep_awake=not bool(args.no_keep_awake),
+        auto_update=not bool(args.no_auto_update),
         init_timeout=int(args.init_timeout),
     )
     return run_onedragon_headless(options, cfg=cfg)
@@ -558,6 +563,12 @@ def _cmd_schedule(args: argparse.Namespace, _cfg: MacBridgeConfig) -> int:
 def _cmd_launch(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
     if args.address:
         cfg.maatools_address = args.address
+    sync_res = sync_upstream_on_startup(
+        cfg.upstream_path,
+        skip=bool(args.no_auto_update),
+    )
+    if sync_res.status != "skipped":
+        print(f"[代码自动更新] {sync_res.message}")
     apply_runtime_patches(cfg, include_gui=True)
 
     import traceback
@@ -688,6 +699,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_onedragon_run_args(p_od)
     p_od.add_argument("--no-lock", action="store_true", help="跳过单实例互斥锁检查")
     p_od.add_argument("--no-keep-awake", action="store_true", help="运行期间不启用 caffeinate 防睡眠")
+    p_od.add_argument("--no-auto-update", action="store_true", help="本次启动跳过上游代码自动更新")
     p_od.add_argument("--init-timeout", type=int, default=60, help="等待上下文初始化超时秒数（默认 60）")
 
     p_sched = sub.add_parser("schedule", help="管理 macOS launchd 每日定时执行任务")
@@ -725,6 +737,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_launch = sub.add_parser("launch", help="挂载 1A 运行时补丁并启动原版 PySide6 界面")
     p_launch.add_argument("--address", default="", help="覆盖 MaaTools 地址")
+    p_launch.add_argument("--no-auto-update", action="store_true", help="本次启动跳过上游代码自动更新")
 
     return parser
 

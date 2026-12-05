@@ -12,6 +12,7 @@ from pathlib import Path
 from zzz_mac.config import MacBridgeConfig
 from zzz_mac.patches import apply_runtime_patches
 from zzz_mac.paths import get_locks_dir
+from zzz_mac.upstream import sync_upstream_on_startup
 
 logger = logging.getLogger("zzz_mac.headless")
 
@@ -32,6 +33,7 @@ class HeadlessRunOptions:
     address: str = ""
     use_lock: bool = True
     keep_awake: bool = True
+    auto_update: bool = True
     init_timeout: int = 60
 
 
@@ -136,6 +138,12 @@ def run_onedragon_headless(
             active_cfg = cfg or MacBridgeConfig.load()
             if options.address:
                 active_cfg.maatools_address = options.address
+            sync_res = sync_upstream_on_startup(
+                active_cfg.upstream_path,
+                skip=not options.auto_update,
+            )
+            if sync_res.status != "skipped":
+                print(f"[代码自动更新] {sync_res.message}")
             apply_runtime_patches(active_cfg, include_gui=False)
 
             from one_dragon.base.config.custom_config import UILanguageEnum

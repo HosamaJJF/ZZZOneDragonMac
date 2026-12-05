@@ -243,17 +243,35 @@ def smoke_test_app(app_path: Path) -> None:
             print("[SMOKE OK] 离屏启动完整上游 PySide6 AppWindow 成功")
 
 
+def export_standalone_playcover_plugin(app_path: Path) -> Path:
+    """将包内已签名转换好的 PlayCover 插件单独导出到 dist/，便于手动导入与附带发布。"""
+    src_plugin = app_path / "Contents" / "Resources" / BRIDGE_DYLIB_NAME
+    if not src_plugin.is_file():
+        raise FileNotFoundError(f"应用包内缺少 PlayCover 插件: {src_plugin}")
+    dst_plugin = DIST_DIR / BRIDGE_DYLIB_NAME
+    DIST_DIR.mkdir(parents=True, exist_ok=True)
+    if dst_plugin.exists():
+        dst_plugin.unlink()
+    _run(["/usr/bin/ditto", str(src_plugin), str(dst_plugin)])
+    return dst_plugin
+
+
 def build_dmg(app_path: Path) -> Path:
-    """将 dist/ZZZOneDragonMac.app 封装为带 Applications 快捷方式的标准 macOS DMG。"""
+    """将 dist/ZZZOneDragonMac.app 与 PlayCover 插件一并封装为标准 macOS DMG。"""
     dmg_path = DIST_DIR / f"ZZZOneDragonMac-mac-{__version__}-arm64.dmg"
     if dmg_path.exists():
         dmg_path.unlink()
+
+    plugin_src = app_path / "Contents" / "Resources" / BRIDGE_DYLIB_NAME
+    if not plugin_src.is_file():
+        raise FileNotFoundError(f"应用包内缺少 PlayCover 插件: {plugin_src}")
 
     with tempfile.TemporaryDirectory(prefix="zzz_dmg_stage_") as tmp:
         stage = Path(tmp) / "stage"
         stage.mkdir()
         # 使用 ditto 保留符号链接与代码签名元数据
         _run(["/usr/bin/ditto", str(app_path), str(stage / APP_NAME)])
+        _run(["/usr/bin/ditto", str(plugin_src), str(stage / BRIDGE_DYLIB_NAME)])
         os.symlink("/Applications", stage / "Applications")
         _run(
             [
@@ -269,7 +287,7 @@ def build_dmg(app_path: Path) -> Path:
                 str(dmg_path),
             ]
         )
-    print(f"已生成 DMG 安装镜像: {dmg_path}")
+    print(f"已生成 DMG 安装镜像: {dmg_path}（含 {APP_NAME} 与 {BRIDGE_DYLIB_NAME}）")
     return dmg_path
 
 
@@ -287,6 +305,7 @@ def main(argv: list[str] | None = None) -> int:
         app_path = DIST_DIR / APP_NAME
         if not app_path.is_dir():
             raise FileNotFoundError(f"未找到已构建的应用包: {app_path}")
+        export_standalone_playcover_plugin(app_path)
         build_dmg(app_path)
         return 0
 
@@ -298,6 +317,7 @@ def main(argv: list[str] | None = None) -> int:
 
     app_path = (DIST_DIR / APP_NAME) if args.skip_pyinstaller else build_pyinstaller_app()
     embed_native_libraries_and_sign(app_path, identity=args.sign_identity)
+    export_standalone_playcover_plugin(app_path)
 
     if not args.skip_smoke:
         smoke_test_app(app_path)

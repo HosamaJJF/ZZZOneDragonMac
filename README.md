@@ -114,7 +114,8 @@ uv run python packaging/build_app.py --dmg
 
 构建产物位于：
 - `dist/ZZZOneDragonMac.app`（独立 Apple Silicon 应用包，可直接拖入 `/Applications` 双击运行）
-- `dist/ZZZOneDragonMac-mac-<version>-arm64.dmg`（带 `/Applications` 快捷方式的安装镜像）
+- `dist/libZZZPlayCoverBridge.dylib`（独立导出的 Mac Catalyst PlayCover 插件，便于手动在 PlayCover「自定义插件」中选择添加或单独发布）
+- `dist/ZZZOneDragonMac-mac-<version>-arm64.dmg`（带 `/Applications` 快捷方式与 `libZZZPlayCoverBridge.dylib` 的安装镜像）
 
 开箱即用说明：
 - **首次启动自动配置**：双击 `ZZZOneDragonMac.app` 后会弹出启动准备窗口，自动使用内置 `pygit2` 拉取纯净上游仓库到 `~/Library/Application Support/ZZZOneDragonMac/upstream/`（无需安装 Python、uv、Xcode 或 git），并自动将包内 `libZZZPlayCoverBridge.dylib` 同步到 PlayCover `UserPlugins`。

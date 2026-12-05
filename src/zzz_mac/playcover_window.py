@@ -65,7 +65,20 @@ class PlayCoverGameWindow:
         return self if self.is_win_valid else None
 
     def get_hwnd(self) -> int | None:
-        return None
+        """返回 PlayCover 游戏进程 PID（供 macOS 进程音频捕获定位目标进程）。"""
+        if self.bridge is not None:
+            if self.bridge.pid > 0:
+                return self.bridge.pid
+            try:
+                ep = self.bridge.read_endpoint()
+                pid = ep.get("pid")
+                if isinstance(pid, int) and pid > 0:
+                    return pid
+            except Exception:
+                pass
+        from zzz_mac.macos_audio_capture import find_game_process_pid
+
+        return find_game_process_pid()
 
     @property
     def is_win_valid(self) -> bool:

@@ -140,7 +140,22 @@ def test_runtime_patches_keep_upstream_clean_and_wire_playcover_controller(tmp_p
         if i18_utils.get_default_lang() == "zh":
             assert i18_utils.gt("游戏设置") == "游戏设置"
 
-        # 9. 上游仓库在整套导入与运行期间保持一字节未改
+        # 9. 进程音频捕获模块应替换为 macOS CoreAudio Process Tap（不触发 Win32 _GUID 报错）
+        from one_dragon.utils.process_audio_capture import (
+            ProcessAudioCapture,
+            ProcessAudioCaptureError,
+            get_pid_by_hwnd,
+            is_process_audio_capture_supported,
+        )
+
+        assert issubclass(ProcessAudioCaptureError, RuntimeError)
+        assert ProcessAudioCapture is not None
+        assert is_process_audio_capture_supported() is True
+        hwnd = ctrl.game_win.get_hwnd()
+        assert isinstance(hwnd, int) and hwnd > 0
+        assert get_pid_by_hwnd(hwnd) == hwnd
+
+        # 10. 上游仓库在整套导入与运行期间保持一字节未改
         st = inspect_upstream(_upstream_dir())
         assert st.is_clean is True, f"upstream 工作区被意外修改: {st.dirty_files}"
     finally:

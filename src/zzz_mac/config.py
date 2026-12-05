@@ -7,6 +7,14 @@ from typing import Any
 
 import yaml
 
+from zzz_mac.paths import (
+    get_bridge_dylib_path,
+    get_config_dir,
+    get_data_dir,
+    get_default_upstream_dir,
+    get_source_repo_root,
+)
+
 SUPPORTED_BUNDLE_IDS: tuple[str, ...] = (
     "com.miHoYo.Nap",
     "com.HoYoverse.Nap",
@@ -16,13 +24,13 @@ PLAYCOVER_CONTAINER = Path.home() / "Library" / "Containers" / "io.playcover.Pla
 
 
 def get_project_root() -> Path:
-    """返回 ZZZOneDragonMac 仓库根目录。"""
-    return Path(__file__).resolve().parents[2]
+    """返回源码仓库根目录；打包为 .app 运行时回退到可写数据根目录。"""
+    return get_source_repo_root() or get_data_dir()
 
 
 def get_config_path() -> Path:
     """返回 macOS 适配层配置文件路径（独立于 upstream/）。"""
-    return get_project_root() / "config" / "mac_bridge.yml"
+    return get_config_dir() / "mac_bridge.yml"
 
 
 def playcover_app_path(bundle_id: str) -> Path:
@@ -66,6 +74,27 @@ def detect_maatools_address(bundle_id: str) -> str:
     if isinstance(port, int) and 1 <= port <= 65535:
         return f"127.0.0.1:{port}"
     return "127.0.0.1:1717"
+
+
+def playcover_user_plugin_path(bundle_id: str) -> Path:
+    """返回 PlayCover UserPlugins 存储目录中已安装的桥接插件路径。"""
+    return (
+        PLAYCOVER_CONTAINER
+        / "PlayTools"
+        / "UserPlugins"
+        / bundle_id
+        / "libZZZPlayCoverBridge.dylib"
+    )
+
+
+def playcover_app_plugin_path(bundle_id: str) -> Path:
+    """返回 PlayCover 应用包内 Frameworks/UserPlugins 中的桥接插件路径。"""
+    return (
+        playcover_app_path(bundle_id)
+        / "Frameworks"
+        / "UserPlugins"
+        / "libZZZPlayCoverBridge.dylib"
+    )
 
 
 def discover_bridge_endpoint_path(bundle_id: str) -> Path:
@@ -114,7 +143,7 @@ class MacBridgeConfig:
         if self.resize_mode not in ("physical", "logical"):
             self.resize_mode = "physical"
         if not self.upstream_dir:
-            self.upstream_dir = str(get_project_root() / "upstream")
+            self.upstream_dir = str(get_default_upstream_dir())
         return self
 
     @property
@@ -127,7 +156,7 @@ class MacBridgeConfig:
 
     @property
     def dylib_build_path(self) -> Path:
-        return get_project_root() / "build" / "libZZZPlayCoverBridge.dylib"
+        return get_bridge_dylib_path()
 
     @classmethod
     def load(cls, path: Path | None = None) -> MacBridgeConfig:

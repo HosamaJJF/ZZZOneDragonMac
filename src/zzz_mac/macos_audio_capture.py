@@ -9,7 +9,8 @@ from pathlib import Path
 import numpy as np
 import psutil
 
-from zzz_mac.config import SUPPORTED_BUNDLE_IDS, get_project_root
+from zzz_mac.config import SUPPORTED_BUNDLE_IDS
+from zzz_mac.paths import get_audio_tap_dylib_path as _get_audio_tap_dylib_path
 
 logger = logging.getLogger("zzz_mac.audio")
 
@@ -24,7 +25,7 @@ class ProcessAudioCaptureError(RuntimeError):
 
 
 def get_audio_tap_dylib_path() -> Path:
-    return get_project_root() / "build" / "libZZZAudioTap.dylib"
+    return _get_audio_tap_dylib_path()
 
 
 def _load_audio_tap_lib() -> ctypes.CDLL | None:

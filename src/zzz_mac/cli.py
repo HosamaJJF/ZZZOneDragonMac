@@ -8,15 +8,34 @@ import sys
 import time
 from pathlib import Path
 
+from zzz_mac import __version__
 from zzz_mac.bridge_client import BridgeClient
 from zzz_mac.config import (
     PLAYCOVER_CONTAINER,
     MacBridgeConfig,
     playcover_app_path,
+    playcover_user_plugin_path,
     read_playcover_settings,
 )
+from zzz_mac.game_lifecycle import (
+    close_playcover_game,
+    launch_playcover_game,
+    wait_game_ready,
+)
+from zzz_mac.headless import HeadlessRunOptions, run_onedragon_headless
 from zzz_mac.maatools import MaaToolsClient
 from zzz_mac.patches import apply_runtime_patches
+from zzz_mac.paths import describe_runtime_layout, is_plugin_sync_needed
+from zzz_mac.scheduler import (
+    SchedulerError,
+    ScheduleSpec,
+    build_launchd_plist,
+    format_schedule_summary,
+    get_launch_agent_status,
+    install_launch_agent,
+    kickstart_launch_agent,
+    remove_launch_agent,
+)
 from zzz_mac.upstream import ensure_upstream_cloned, inspect_upstream
 
 
@@ -115,6 +134,11 @@ def _path_status(path: Path, *, expect_dir: bool = False) -> str:
 
 def _cmd_doctor(_args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
     print("=== ZZZOneDragonMac 环境自检 ===")
+    layout = describe_runtime_layout()
+    print(
+        f"运行模式: mode={layout['mode']}, version=mac-{__version__}, "
+        f"data_dir={layout['data_dir']}, logs_dir={layout['logs_dir']}"
+    )
     print(
         f"配置文件: bundle_id={cfg.bundle_id}, input_mode={cfg.input_mode}, "
         f"maatools={cfg.maatools_address}, profile={cfg.gamepad_profile}"
@@ -158,13 +182,7 @@ def _cmd_doctor(_args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
     audio_note = " (CoreAudio Process Tap 就绪)" if is_process_audio_capture_supported() else ""
     print(f"[{audio_status}] 进程音频捕获库: {audio_dylib}{audio_note}")
 
-    user_plugin = (
-        PLAYCOVER_CONTAINER
-        / "PlayTools"
-        / "UserPlugins"
-        / cfg.bundle_id
-        / "libZZZPlayCoverBridge.dylib"
-    )
+    user_plugin = playcover_user_plugin_path(cfg.bundle_id)
     plugin_status = _path_status(user_plugin, expect_dir=False)
     if plugin_status == "MISSING":
         plugin_status = "WARN"
@@ -172,9 +190,18 @@ def _cmd_doctor(_args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
     platform_note = f" (platform={plugin_platform})" if plugin_platform else ""
     if plugin_platform and plugin_platform != "MACCATALYST":
         plugin_status = "WARN"
+    needs_sync = (
+        plugin_status == "OK"
+        and dylib_status == "OK"
+        and is_plugin_sync_needed(cfg.dylib_build_path, user_plugin)
+    )
+    if needs_sync:
+        plugin_status = "WARN"
     print(f"[{plugin_status}] PlayCover 已安装插件: {user_plugin}{platform_note}")
     if plugin_platform and plugin_platform != "MACCATALYST":
         print("  -> 警告: 插件 Mach-O 平台不是 MACCATALYST，PlayCover 会拒绝加载，请重新运行 `zzz-mac install-plugin`")
+    if needs_sync:
+        print("  -> 提示: 本地插件产物已更新，与 PlayCover 已安装副本不一致，请运行 `zzz-mac install-plugin` 同步")
 
     st = inspect_upstream(cfg.upstream_path)
     print(
@@ -213,6 +240,15 @@ def _cmd_doctor(_args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
         mt.close()
     except Exception as exc:
         print(f"[INFO] MaaTools 未连接（游戏未运行或未开启 MaaTools）: {exc}")
+
+    sched = get_launch_agent_status()
+    if sched.installed and sched.spec is not None:
+        state_note = f"loaded={sched.loaded}"
+        if sched.state:
+            state_note += f", state={sched.state}"
+        print(f"[OK] 定时每日运行: {format_schedule_summary(sched.spec)} ({state_note})")
+    else:
+        print("[INFO] 定时每日运行: 未启用（可用 `zzz-mac schedule set --time 05:00` 开启）")
 
     return 0
 
@@ -417,6 +453,108 @@ def _cmd_poc_capture(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
         mt.close()
 
 
+def _cmd_start_game(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
+    if args.address:
+        cfg.maatools_address = args.address
+    res = launch_playcover_game(cfg, background=bool(args.background))
+    if not res.ok:
+        print(res.message, file=sys.stderr)
+        return 1
+    print(res.message)
+    if args.wait:
+        ok, msg = wait_game_ready(
+            cfg,
+            timeout=float(args.timeout),
+            align_window=None if not args.no_align else False,
+        )
+        print(msg)
+        return 0 if ok else 1
+    return 0
+
+
+def _cmd_close_game(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
+    if args.address:
+        cfg.maatools_address = args.address
+    res = close_playcover_game(cfg, timeout=float(args.timeout))
+    print(res.message)
+    return 0 if res.closed else 1
+
+
+def _cmd_run_onedragon(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
+    options = HeadlessRunOptions(
+        instance=args.instance or "",
+        close_game=bool(args.close_game),
+        shutdown=args.shutdown,
+        hibernate=bool(args.hibernate),
+        sleep=bool(args.sleep),
+        address=args.address or "",
+        use_lock=not bool(args.no_lock),
+        keep_awake=not bool(args.no_keep_awake),
+        init_timeout=int(args.init_timeout),
+    )
+    return run_onedragon_headless(options, cfg=cfg)
+
+
+def _cmd_schedule(args: argparse.Namespace, _cfg: MacBridgeConfig) -> int:
+    action = args.schedule_action
+    try:
+        if action == "set":
+            times = args.time or ["05:00"]
+            spec = ScheduleSpec(
+                times=times,
+                weekdays=args.weekday or [],
+                instance=args.instance or "",
+                close_game=bool(args.close_game),
+                sleep=bool(args.sleep),
+                hibernate=bool(args.hibernate),
+                shutdown=args.shutdown,
+                address=args.address or "",
+            ).normalized()
+            if args.dry_run:
+                plist_data = build_launchd_plist(spec)
+                print(json.dumps(plist_data, ensure_ascii=False, indent=2))
+                return 0
+            plist_path = install_launch_agent(spec)
+            print(f"已启用 macOS 定时任务: {format_schedule_summary(spec)}")
+            print(f"LaunchAgent 配置: {plist_path}")
+            print("提示: 若 Mac 在计划时间处于睡眠，launchd 会在唤醒后自动补跑；如需定时唤醒可配置 `sudo pmset repeat wakeorpoweron MTWRFSU HH:MM:00`。")
+            return 0
+
+        if action == "status":
+            st = get_launch_agent_status()
+            if not st.installed:
+                print(f"未启用定时任务（未找到 {st.plist_path}）")
+                return 0
+            summary = format_schedule_summary(st.spec) if st.spec is not None else "配置解析失败"
+            print(f"计划时间: {summary}")
+            print(f"配置文件: {st.plist_path}")
+            print(f"launchd 状态: loaded={st.loaded}, state={st.state or 'N/A'}, runs={st.runs}, last_exit={st.last_exit_code}")
+            if st.program_arguments:
+                print(f"启动命令: {' '.join(st.program_arguments)}")
+            if st.stdout_log:
+                print(f"标准日志: {st.stdout_log}")
+            if st.stderr_log:
+                print(f"错误日志: {st.stderr_log}")
+            return 0
+
+        if action == "run-now":
+            kickstart_launch_agent()
+            print("已向 macOS launchd 发送立即执行请求，请查看定时日志确认运行进度。")
+            return 0
+
+        if action == "remove":
+            existed = remove_launch_agent()
+            if existed:
+                print("已停用并删除 macOS 定时任务。")
+            else:
+                print("定时任务当前未启用，无需移除。")
+            return 0
+    except (ValueError, SchedulerError) as exc:
+        print(f"定时任务操作失败: {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
 def _cmd_launch(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
     if args.address:
         cfg.maatools_address = args.address
@@ -473,18 +611,48 @@ def _cmd_launch(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
         return 1
 
 
+def _add_onedragon_run_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("-i", "--instance", default="", help="指定运行的账号实例，多个用英文逗号分隔，如 1,2")
+    parser.add_argument("-c", "--close-game", action="store_true", help="运行结束后关闭游戏")
+    power_group = parser.add_mutually_exclusive_group()
+    power_group.add_argument(
+        "-s",
+        "--shutdown",
+        type=int,
+        nargs="?",
+        const=60,
+        default=None,
+        help="运行结束后关机（macOS 需授权，默认 60 秒）",
+    )
+    power_group.add_argument("--hibernate", action="store_true", help="运行结束后休眠（macOS 等同睡眠）")
+    power_group.add_argument("--sleep", action="store_true", help="运行结束后让 Mac 进入睡眠")
+    parser.add_argument("--address", default="", help="覆盖 MaaTools 地址，如 127.0.0.1:1717")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="zzz-mac",
         description="ZenlessZoneZero-OneDragon macOS (PlayCover) 启动与调试工具",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument("-v", "--version", action="store_true", help="显示当前 macOS 启动器版本")
+    sub = parser.add_subparsers(dest="command")
 
     p_sync = sub.add_parser("sync-upstream", help="拉取或检查纯净上游仓库 upstream/")
     p_sync.add_argument("--dir", default="", help="指定上游仓库目录")
 
-    sub.add_parser("doctor", help="检查 PlayCover、插件、MaaTools 与上游状态")
+    sub.add_parser("doctor", help="检查 PlayCover、插件、MaaTools、定时任务与上游状态")
     sub.add_parser("install-plugin", help="将编译好的插件安装到 PlayCover 绝区零 UserPlugins 目录")
+
+    p_start = sub.add_parser("start-game", help="通过 PlayCover 启动绝区零（可选等待窗口与插件就绪）")
+    p_start.add_argument("--background", action="store_true", help="使用 `open -g` 后台启动，不抢前台焦点")
+    p_start.add_argument("--wait", action="store_true", help="等待 MaaTools 与 PC 键鼠插件就绪")
+    p_start.add_argument("--timeout", type=float, default=90.0, help="等待就绪超时时间（秒，默认 90）")
+    p_start.add_argument("--no-align", action="store_true", help="等待就绪时跳过自动对齐 1920×1080")
+    p_start.add_argument("--address", default="", help="覆盖 MaaTools 地址")
+
+    p_close = sub.add_parser("close-game", help="优雅关闭 PlayCover 绝区零进程（MaaTools TERM -> SIGTERM -> SIGKILL）")
+    p_close.add_argument("--timeout", type=float, default=15.0, help="等待进程退出超时时间（秒，默认 15）")
+    p_close.add_argument("--address", default="", help="覆盖 MaaTools 地址")
 
     p_align = sub.add_parser("align-window", help="在 PlayCover 可调整大小模式下精确对齐窗口分辨率")
     p_align.add_argument("--width", type=int, default=1920, help="目标宽度（默认 1920）")
@@ -516,26 +684,97 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap.add_argument("--frames", type=int, default=5, help="连续抓图帧数")
     p_cap.add_argument("--save", default="", help="保存最后一帧截图路径")
 
+    p_od = sub.add_parser("run-onedragon", help="无头执行一条龙日常任务（兼容原版启动器参数，适合脚本/定时调用）")
+    _add_onedragon_run_args(p_od)
+    p_od.add_argument("--no-lock", action="store_true", help="跳过单实例互斥锁检查")
+    p_od.add_argument("--no-keep-awake", action="store_true", help="运行期间不启用 caffeinate 防睡眠")
+    p_od.add_argument("--init-timeout", type=int, default=60, help="等待上下文初始化超时秒数（默认 60）")
+
+    p_sched = sub.add_parser("schedule", help="管理 macOS launchd 每日定时执行任务")
+    sched_sub = p_sched.add_subparsers(dest="schedule_action", required=True)
+
+    p_sched_set = sched_sub.add_parser("set", help="设置或更新定时每日执行")
+    p_sched_set.add_argument(
+        "--time",
+        action="append",
+        help="执行时间 HH:MM（可重复传入或逗号分隔，如 --time 05:00 --time 20:00；默认 05:00）",
+    )
+    p_sched_set.add_argument(
+        "--weekday",
+        action="append",
+        help="限定星期执行（默认每天；支持 1-7/0 或 mon..sun/周一..周日，可逗号分隔）",
+    )
+    p_sched_set.add_argument("-i", "--instance", default="", help="指定账号实例，如 1,2")
+    p_sched_set.add_argument(
+        "-c",
+        "--close-game",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="运行结束后关闭游戏（默认开启，可用 --no-close-game 关闭）",
+    )
+    sched_power = p_sched_set.add_mutually_exclusive_group()
+    sched_power.add_argument("--sleep", action="store_true", help="运行结束后让 Mac 睡眠")
+    sched_power.add_argument("--hibernate", action="store_true", help="运行结束后休眠（macOS 等同睡眠）")
+    sched_power.add_argument("-s", "--shutdown", type=int, nargs="?", const=60, default=None, help="运行结束后关机")
+    p_sched_set.add_argument("--address", default="", help="固定 MaaTools 地址")
+    p_sched_set.add_argument("--dry-run", action="store_true", help="仅打印将生成的 launchd plist，不实际写入")
+
+    sched_sub.add_parser("status", help="查看当前 macOS 定时任务状态与日志路径")
+    sched_sub.add_parser("run-now", help="立即通过 launchd 试跑一次定时任务")
+    sched_sub.add_parser("remove", help="停用并移除 macOS 定时任务")
+
     p_launch = sub.add_parser("launch", help="挂载 1A 运行时补丁并启动原版 PySide6 界面")
     p_launch.add_argument("--address", default="", help="覆盖 MaaTools 地址")
 
     return parser
 
 
+def normalize_cli_argv(argv: list[str] | None) -> list[str]:
+    """规范化 CLI 参数，兼顾 macOS .app 双击启动与原版 Windows 启动器 `-o/--onedragon` 习惯。"""
+    raw = list(sys.argv[1:] if argv is None else argv)
+    # macOS LaunchServices 启动 .app 时会自动附加 -psn_0_xxxx 参数
+    cleaned = [tok for tok in raw if not tok.startswith("-psn_")]
+    if not cleaned:
+        return ["launch"]
+
+    # 兼容原版 OneDragon-Launcher.exe 风格：`zzz-mac -o -c -i 1,2 --sleep`
+    if cleaned[0] in ("-o", "--onedragon") or (
+        cleaned[0].startswith("-")
+        and cleaned[0] not in ("-h", "--help", "-v", "--version")
+        and any(tok in ("-o", "--onedragon") for tok in cleaned)
+    ):
+        forwarded = [tok for tok in cleaned if tok not in ("-o", "--onedragon")]
+        return ["run-onedragon", *forwarded]
+
+    return cleaned
+
+
 def main(argv: list[str] | None = None) -> int:
+    normalized = normalize_cli_argv(argv)
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(normalized)
+
+    if args.version:
+        print(f"ZZZOneDragonMac mac-{__version__}")
+        return 0
+    if not args.command:
+        args = parser.parse_args(["launch"])
+
     cfg = MacBridgeConfig.load()
 
     dispatch = {
         "sync-upstream": _cmd_sync_upstream,
         "doctor": _cmd_doctor,
         "install-plugin": _cmd_install_plugin,
+        "start-game": _cmd_start_game,
+        "close-game": _cmd_close_game,
         "align-window": _cmd_align_window,
         "probe-gamepad": _cmd_probe_gamepad,
         "probe-desktop": _cmd_probe_desktop,
         "probe-audio": _cmd_probe_audio,
         "poc-capture": _cmd_poc_capture,
+        "run-onedragon": _cmd_run_onedragon,
+        "schedule": _cmd_schedule,
         "launch": _cmd_launch,
     }
     return dispatch[args.command](args, cfg)

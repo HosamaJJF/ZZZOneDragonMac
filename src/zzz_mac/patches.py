@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import locale
 import logging
@@ -9,10 +10,17 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 from zzz_mac import __version__
-from zzz_mac.config import MacBridgeConfig, playcover_app_path
+from zzz_mac.config import MacBridgeConfig
+from zzz_mac.game_lifecycle import (
+    close_playcover_game,
+    is_bridge_plugin_installed,
+    launch_playcover_game,
+)
+from zzz_mac.paths import get_logs_dir, get_self_launch_command
 from zzz_mac.win32_shims import install_win32_shims
 
 logger = logging.getLogger("zzz_mac.patches")
@@ -169,7 +177,7 @@ def _patch_app_utils() -> None:
 
     def mac_start_one_dragon(restart: bool) -> None:
         env = os.environ.copy()
-        subprocess.Popen([sys.executable, "-m", "zzz_mac", "launch"], env=env)
+        subprocess.Popen(get_self_launch_command("launch"), env=env)
         if restart:
             sys.exit(0)
 
@@ -329,21 +337,116 @@ def _patch_process_audio_capture() -> None:
     AudioRecorder._record_device_loop = mac_record_device_loop  # type: ignore[method-assign]
 
 
+def _replace_operation_node(
+    cls: type,
+    method_name: str,
+    new_func,
+    *,
+    node_max_retry_times: int | None = None,
+) -> None:
+    """安全替换上游 @operation_node 节点实现，完整保留节点元信息与 @node_from 边。"""
+    from one_dragon.base.operation.operation_node import OperationNode
+
+    orig = getattr(cls, method_name)
+    orig_node = getattr(orig, "operation_node_annotation", None)
+    if orig_node is not None:
+        new_node = OperationNode(
+            cn=orig_node.cn,
+            op_method=new_func,
+            op=orig_node.op,
+            retry_on_op_fail=orig_node.retry_on_op_fail,
+            wait_after_op=orig_node.wait_after_op,
+            timeout_seconds=orig_node.timeout_seconds,
+            is_start_node=orig_node.is_start_node,
+            node_max_retry_times=(
+                orig_node.node_max_retry_times
+                if node_max_retry_times is None
+                else node_max_retry_times
+            ),
+            mute=orig_node.mute,
+            screenshot_before_round=orig_node.screenshot_before_round,
+            save_status=orig_node.save_status,
+        )
+        new_func.operation_node_annotation = new_node
+    orig_edges = getattr(orig, "operation_edge_annotation", None)
+    if orig_edges is not None:
+        new_func.operation_edge_annotation = list(orig_edges)
+    setattr(cls, method_name, new_func)
+
+
 def _patch_enter_game(mac_config: MacBridgeConfig) -> None:
     from zzz_od.operation.enter_game import auto_hdr, open_game
 
-    auto_hdr.DisableAutoHDR.disable_auto_hdr = lambda self: self.round_success("macOS 无需调整 HDR")
-    auto_hdr.EnableAutoHDR.enable_auto_hdr = lambda self: self.round_success("macOS 无需调整 HDR")
+    def mac_disable_auto_hdr(self):
+        return self.round_success("macOS 无需调整 HDR")
+
+    def mac_enable_auto_hdr(self):
+        return self.round_success("macOS 无需调整 HDR")
 
     def mac_open_game(self):
-        app_path = playcover_app_path(mac_config.bundle_id)
-        if app_path.is_dir():
-            subprocess.Popen(["open", "-a", str(app_path)])
-        else:
-            subprocess.Popen(["open", "-b", mac_config.bundle_id])
-        return self.round_success("已通过 PlayCover 启动绝区零", wait=5)
+        cfg = _ACTIVE_CONFIG or mac_config
+        self._mac_window_ready_at = None
+        self._mac_window_aligned = False
+        result = launch_playcover_game(cfg)
+        if not result.ok:
+            return self.round_fail(result.message)
+        if result.already_running:
+            return self.round_success(result.message)
+        return self.round_success(result.message, wait=3)
 
-    open_game.OpenGame.open_game = mac_open_game
+    def mac_wait_game(self):
+        cfg = _ACTIVE_CONFIG or mac_config
+        ctrl = self.ctx.controller
+        ctrl.init_game_win()
+        if not ctrl.is_game_window_ready:
+            return self.round_retry("等待 PlayCover 绝区零窗口就绪", wait=1.5)
+
+        now = time.monotonic()
+        ready_at = getattr(self, "_mac_window_ready_at", None)
+        if ready_at is None:
+            ready_at = now
+            self._mac_window_ready_at = ready_at
+
+        bridge = getattr(ctrl, "bridge", None)
+        if cfg.input_mode != "touch" and bridge is not None:
+            expect_plugin = bridge.connected or is_bridge_plugin_installed(cfg.bundle_id)
+            if bridge.connected:
+                if cfg.auto_align_window and not getattr(self, "_mac_window_aligned", False):
+                    with contextlib.suppress(Exception):
+                        ctrl.align_game_window()
+                        self._mac_window_aligned = True
+                if not bridge.desktop_ready:
+                    with contextlib.suppress(Exception):
+                        bridge.status()
+
+            if expect_plugin and not bridge.desktop_ready and (now - ready_at) < 25.0:
+                return self.round_retry("等待 PlayCover PC 键鼠插件就绪", wait=1.0)
+
+        if (
+            bridge is not None
+            and bridge.connected
+            and cfg.auto_align_window
+            and not getattr(self, "_mac_window_aligned", False)
+        ):
+            with contextlib.suppress(Exception):
+                ctrl.align_game_window()
+                self._mac_window_aligned = True
+
+        if self.ctx.run_context.is_context_running and hasattr(ctrl, "ensure_session_active"):
+            ctrl.ensure_session_active()
+
+        ctrl.active_window()
+        return self.round_success("PlayCover 绝区零窗口已就绪")
+
+    _replace_operation_node(auto_hdr.DisableAutoHDR, "disable_auto_hdr", mac_disable_auto_hdr)
+    _replace_operation_node(auto_hdr.EnableAutoHDR, "enable_auto_hdr", mac_enable_auto_hdr)
+    _replace_operation_node(open_game.OpenGame, "open_game", mac_open_game)
+    _replace_operation_node(
+        open_game.OpenGame,
+        "wait_game",
+        mac_wait_game,
+        node_max_retry_times=90,
+    )
 
 
 def _patch_context_controller(mac_config: MacBridgeConfig) -> None:
@@ -406,13 +509,41 @@ def _patch_context_controller(mac_config: MacBridgeConfig) -> None:
 def _patch_gui_interfaces(mac_config: MacBridgeConfig) -> None:
     from one_dragon.utils import os_utils
     from one_dragon.utils.i18_utils import gt
+    from one_dragon_qt.view.one_dragon.one_dragon_run_interface import OneDragonRunInterface
     from one_dragon_qt.view.setting.setting_custom_interface import SettingCustomInterface
+    from one_dragon_qt.widgets.setting_card.expand_setting_card_group import (
+        ExpandSettingCardGroup,
+    )
     from one_dragon_qt.widgets.setting_card.multi_push_setting_card import MultiPushSettingCard
     from one_dragon_qt.widgets.setting_card.switch_setting_card import SwitchSettingCard
     from one_dragon_qt.widgets.setting_card.text_setting_card import TextSettingCard
+    from PySide6.QtCore import QThread, Signal
     from PySide6.QtWidgets import QFileDialog
     from qfluentwidgets import FluentIcon, InfoBar, PushButton, SettingCardGroup
     from zzz_od.gui.view.setting.setting_game_interface import SettingGameInterface
+
+    from zzz_mac.scheduler import (
+        ScheduleSpec,
+        format_schedule_summary,
+        get_launch_agent_status,
+        install_launch_agent,
+        kickstart_launch_agent,
+        remove_launch_agent,
+    )
+
+    class _MacActionWorker(QThread):
+        finished_result = Signal(bool, str)
+
+        def __init__(self, fn, parent=None) -> None:
+            super().__init__(parent)
+            self._fn = fn
+
+        def run(self) -> None:
+            try:
+                ok, msg = self._fn()
+                self.finished_result.emit(bool(ok), str(msg))
+            except Exception as exc:
+                self.finished_result.emit(False, str(exc))
 
     def mac_on_banner_select(self) -> None:
         pictures_dir = str(Path.home() / "Pictures")
@@ -429,133 +560,327 @@ def _patch_gui_interfaces(mac_config: MacBridgeConfig) -> None:
 
     SettingCustomInterface._on_banner_select_clicked = mac_on_banner_select
 
-    if getattr(SettingGameInterface.get_content_widget, "__zzz_mac_patched__", False):
-        return
-    orig_get_content = SettingGameInterface.get_content_widget
+    if not getattr(SettingGameInterface.get_content_widget, "__zzz_mac_patched__", False):
+        orig_get_content = SettingGameInterface.get_content_widget
 
-    def mac_get_content(self):
-        content_widget = orig_get_content(self)
-        # 隐藏仅适用于 Windows 的 HDR 按钮
-        if hasattr(self, "hdr_btn"):
-            self.hdr_btn.setVisible(False)
+        def mac_get_content(self):
+            cfg = _ACTIVE_CONFIG or mac_config
+            content_widget = orig_get_content(self)
+            # 隐藏仅适用于 Windows 的 HDR 按钮
+            if hasattr(self, "hdr_btn"):
+                self.hdr_btn.setVisible(False)
 
-        pc_group = SettingCardGroup("PlayCover（macOS）")
+            pc_group = SettingCardGroup("PlayCover（macOS）")
 
-        addr_card = TextSettingCard(
-            icon=FluentIcon.GLOBE,
-            title="MaaTools 地址",
-            content="PlayCover 中绝区零窗口标题栏显示的本机端口，如 127.0.0.1:1717",
-            input_placeholder="127.0.0.1:1717",
-        )
-        addr_card.setValue(mac_config.maatools_address)
+            addr_card = TextSettingCard(
+                icon=FluentIcon.GLOBE,
+                title="MaaTools 地址",
+                content="PlayCover 中绝区零窗口标题栏显示的本机端口，如 127.0.0.1:1717",
+                input_placeholder="127.0.0.1:1717",
+            )
+            addr_card.setValue(cfg.maatools_address)
 
-        def on_addr_changed(val: str) -> None:
-            cleaned = val.strip()
-            if not cleaned:
-                return
-            mac_config.maatools_address = cleaned
-            mac_config.save()
-            ctrl = getattr(self.ctx, "controller", None)
-            if ctrl is not None and hasattr(ctrl, "maatools"):
+            def on_addr_changed(val: str) -> None:
+                cleaned = val.strip()
+                if not cleaned:
+                    return
+                cfg.maatools_address = cleaned
+                cfg.save()
+                ctrl = getattr(self.ctx, "controller", None)
+                if ctrl is not None and hasattr(ctrl, "maatools"):
+                    try:
+                        from zzz_mac.maatools import MaaToolsClient
+
+                        ctrl.maatools.close()
+                        ctrl.maatools = MaaToolsClient(cleaned, allowed_bundle_ids=(cfg.bundle_id,))
+                        ctrl.game_win.maatools = ctrl.maatools
+                    except Exception as exc:
+                        InfoBar.warning(title="地址格式无效", content=str(exc), parent=self, duration=4000)
+
+            addr_card.value_changed.connect(on_addr_changed)
+            pc_group.addSettingCard(addr_card)
+
+            auto_align_card = SwitchSettingCard(
+                icon=FluentIcon.FIT_PAGE,
+                title="连接时自动对齐 1920×1080",
+                content="PlayCover 使用“可调整大小 (16:9)”模式时自动将内容区设为 1920×1080 物理像素",
+            )
+            auto_align_card.setValue(cfg.auto_align_window, emit_signal=False)
+
+            def on_auto_align(val: bool) -> None:
+                cfg.auto_align_window = bool(val)
+                cfg.save()
+
+            auto_align_card.value_changed.connect(on_auto_align)
+            pc_group.addSettingCard(auto_align_card)
+
+            lock_size_card = SwitchSettingCard(
+                icon=FluentIcon.PIN,
+                title="对齐后锁定窗口尺寸",
+                content="防止鼠标误拖改变窗口大小，仍可随时取消勾选恢复拖拽",
+            )
+            lock_size_card.setValue(cfg.lock_size, emit_signal=False)
+
+            def on_lock_size(val: bool) -> None:
+                cfg.lock_size = bool(val)
+                cfg.save()
+
+            lock_size_card.value_changed.connect(on_lock_size)
+            pc_group.addSettingCard(lock_size_card)
+
+            start_game_btn = PushButton(text="启动游戏", icon=FluentIcon.PLAY, parent=self)
+            close_game_btn = PushButton(text="关闭游戏", icon=FluentIcon.CLOSE, parent=self)
+            align_btn = PushButton(text="对齐 1920×1080", icon=FluentIcon.FIT_PAGE, parent=self)
+            reconnect_btn = PushButton(text="重连虚拟手柄", icon=FluentIcon.GAME, parent=self)
+
+            def on_start_game_clicked() -> None:
+                res = launch_playcover_game(cfg)
+                if res.ok:
+                    InfoBar.success(title="启动游戏", content=res.message, parent=self, duration=3500)
+                else:
+                    InfoBar.error(title="启动游戏失败", content=res.message, parent=self, duration=5000)
+
+            def on_close_game_clicked() -> None:
+                close_game_btn.setEnabled(False)
+                ctrl = getattr(self.ctx, "controller", None)
+
+                def _do_close() -> tuple[bool, str]:
+                    mt = getattr(ctrl, "maatools", None) if ctrl is not None else None
+                    br = getattr(ctrl, "bridge", None) if ctrl is not None else None
+                    res = close_playcover_game(cfg, maatools=mt, bridge=br)
+                    return res.closed, res.message
+
+                worker = _MacActionWorker(_do_close, parent=self)
+                self._mac_close_worker = worker
+
+                def _on_done(ok: bool, msg: str) -> None:
+                    close_game_btn.setEnabled(True)
+                    if ok:
+                        InfoBar.success(title="关闭游戏", content=msg, parent=self, duration=3500)
+                    else:
+                        InfoBar.warning(title="关闭游戏", content=msg, parent=self, duration=5000)
+
+                worker.finished_result.connect(_on_done)
+                worker.start()
+
+            def on_align_clicked() -> None:
+                ctrl = getattr(self.ctx, "controller", None)
+                if ctrl is None or not hasattr(ctrl, "align_game_window"):
+                    InfoBar.warning(title="控制器未就绪", content="请等待初始化完成后重试", parent=self)
+                    return
                 try:
-                    from zzz_mac.maatools import MaaToolsClient
-
-                    ctrl.maatools.close()
-                    ctrl.maatools = MaaToolsClient(cleaned, allowed_bundle_ids=(mac_config.bundle_id,))
-                    ctrl.game_win.maatools = ctrl.maatools
+                    is_idle = self.ctx.run_context.is_context_stop
+                    resp = ctrl.align_game_window(close_if_newly_connected=is_idle) or {}
+                    px_w = resp.get("expected_pixel_width")
+                    px_h = resp.get("expected_pixel_height")
+                    InfoBar.success(
+                        title="窗口已对齐",
+                        content=f"内容区已调整为约 {px_w}×{px_h} px",
+                        parent=self,
+                        duration=3500,
+                    )
                 except Exception as exc:
-                    InfoBar.warning(title="地址格式无效", content=str(exc), parent=self, duration=4000)
+                    InfoBar.error(title="窗口对齐失败", content=str(exc), parent=self, duration=5000)
 
-        addr_card.value_changed.connect(on_addr_changed)
-        pc_group.addSettingCard(addr_card)
+            def on_reconnect_clicked() -> None:
+                ctrl = getattr(self.ctx, "controller", None)
+                if ctrl is None or not hasattr(ctrl, "bridge"):
+                    return
+                was_connected = ctrl.bridge.connected
+                try:
+                    if not was_connected:
+                        ctrl.bridge.connect()
+                    ctrl.bridge.reconnect_gamepad()
+                    InfoBar.success(
+                        title="已重新注册虚拟手柄",
+                        content="如需切换手柄模式，可在绝区零设置 → 输入中选择手柄",
+                        parent=self,
+                        duration=4000,
+                    )
+                except Exception as exc:
+                    InfoBar.error(title="连接插件失败", content=str(exc), parent=self, duration=5000)
+                finally:
+                    if not was_connected and self.ctx.run_context.is_context_stop:
+                        ctrl.bridge.close()
 
-        auto_align_card = SwitchSettingCard(
-            icon=FluentIcon.FIT_PAGE,
-            title="连接时自动对齐 1920×1080",
-            content="PlayCover 使用“可调整大小 (16:9)”模式时自动将内容区设为 1920×1080 物理像素",
-        )
-        auto_align_card.setValue(mac_config.auto_align_window, emit_signal=False)
+            start_game_btn.clicked.connect(on_start_game_clicked)
+            close_game_btn.clicked.connect(on_close_game_clicked)
+            align_btn.clicked.connect(on_align_clicked)
+            reconnect_btn.clicked.connect(on_reconnect_clicked)
+            action_card = MultiPushSettingCard(
+                icon=FluentIcon.SETTING,
+                title="PlayCover 插件快捷操作",
+                content="需在 PlayCover 中加载 libZZZPlayCoverBridge.dylib 并在绝区零设置 → 输入切至「键鼠」PC UI",
+                btn_list=[start_game_btn, close_game_btn, align_btn, reconnect_btn],
+            )
+            pc_group.addSettingCard(action_card)
 
-        def on_auto_align(val: bool) -> None:
-            mac_config.auto_align_window = bool(val)
-            mac_config.save()
+            # 插到内容区最上方（HelpCard 之后）
+            content_widget.v_layout.insertWidget(1, pc_group)
+            return content_widget
 
-        auto_align_card.value_changed.connect(on_auto_align)
-        pc_group.addSettingCard(auto_align_card)
+        mac_get_content.__zzz_mac_patched__ = True  # type: ignore[attr-defined]
+        SettingGameInterface.get_content_widget = mac_get_content
 
-        lock_size_card = SwitchSettingCard(
-            icon=FluentIcon.PIN,
-            title="对齐后锁定窗口尺寸",
-            content="防止鼠标误拖改变窗口大小，仍可随时取消勾选恢复拖拽",
-        )
-        lock_size_card.setValue(mac_config.lock_size, emit_signal=False)
+    if not getattr(OneDragonRunInterface.get_widget_at_top, "__zzz_mac_patched__", False):
+        orig_get_top = OneDragonRunInterface.get_widget_at_top
 
-        def on_lock_size(val: bool) -> None:
-            mac_config.lock_size = bool(val)
-            mac_config.save()
+        def mac_get_widget_at_top(self):
+            top = orig_get_top(self)
+            status = get_launch_agent_status(query_launchctl=False)
+            initial_spec = status.spec or ScheduleSpec(times=["05:00"], close_game=True)
 
-        lock_size_card.value_changed.connect(on_lock_size)
-        pc_group.addSettingCard(lock_size_card)
+            schedule_group = ExpandSettingCardGroup(
+                icon=FluentIcon.CALENDAR,
+                title="定时每日运行（macOS）",
+                content=(
+                    f"已启用：{format_schedule_summary(initial_spec)}"
+                    if status.installed
+                    else "未启用（通过 macOS launchd 在后台无头定时启动一条龙）"
+                ),
+                content_wrap=True,
+            )
 
-        align_btn = PushButton(text="一键对齐 1920×1080", icon=FluentIcon.FIT_PAGE, parent=self)
-        reconnect_btn = PushButton(text="重连虚拟手柄", icon=FluentIcon.GAME, parent=self)
+            enable_switch = SwitchSettingCard(
+                icon=FluentIcon.CALENDAR,
+                title="启用定时每日运行",
+            )
+            enable_switch.setValue(status.installed, emit_signal=False)
+            schedule_group.addHeaderWidget(enable_switch.btn)
 
-        def on_align_clicked() -> None:
-            ctrl = getattr(self.ctx, "controller", None)
-            if ctrl is None or not hasattr(ctrl, "align_game_window"):
-                InfoBar.warning(title="控制器未就绪", content="请等待初始化完成后重试", parent=self)
-                return
-            try:
-                is_idle = self.ctx.run_context.is_context_stop
-                resp = ctrl.align_game_window(close_if_newly_connected=is_idle) or {}
-                px_w = resp.get("expected_pixel_width")
-                px_h = resp.get("expected_pixel_height")
-                InfoBar.success(
-                    title="窗口已对齐",
-                    content=f"内容区已调整为约 {px_w}×{px_h} px",
-                    parent=self,
-                    duration=3500,
-                )
-            except Exception as exc:
-                InfoBar.error(title="窗口对齐失败", content=str(exc), parent=self, duration=5000)
+            time_card = TextSettingCard(
+                icon=FluentIcon.HISTORY,
+                title="每日执行时间",
+                content="24 小时制 HH:MM，支持逗号分隔多个时间（如 05:00,20:00）",
+                input_placeholder="05:00",
+            )
+            time_card.setValue(",".join(initial_spec.times))
+            schedule_group.addSettingCard(time_card)
 
-        def on_reconnect_clicked() -> None:
-            ctrl = getattr(self.ctx, "controller", None)
-            if ctrl is None or not hasattr(ctrl, "bridge"):
-                return
-            was_connected = ctrl.bridge.connected
-            try:
-                if not was_connected:
-                    ctrl.bridge.connect()
-                ctrl.bridge.reconnect_gamepad()
-                InfoBar.success(
-                    title="已重新注册虚拟手柄",
-                    content="如需切换手柄模式，可在绝区零设置 → 输入中选择手柄",
-                    parent=self,
-                    duration=4000,
-                )
-            except Exception as exc:
-                InfoBar.error(title="连接插件失败", content=str(exc), parent=self, duration=5000)
-            finally:
-                if not was_connected and self.ctx.run_context.is_context_stop:
-                    ctrl.bridge.close()
+            instance_card = TextSettingCard(
+                icon=FluentIcon.PEOPLE,
+                title="指定运行实例",
+                content="留空按当前一条龙设置运行；指定多实例请用逗号分隔（如 1,2）",
+                input_placeholder="留空默认",
+            )
+            instance_card.setValue(initial_spec.instance)
+            schedule_group.addSettingCard(instance_card)
 
-        align_btn.clicked.connect(on_align_clicked)
-        reconnect_btn.clicked.connect(on_reconnect_clicked)
-        action_card = MultiPushSettingCard(
-            icon=FluentIcon.SETTING,
-            title="PlayCover 插件快捷操作",
-            content="需在 PlayCover 中加载 libZZZPlayCoverBridge.dylib 并在绝区零设置 → 输入切至「键鼠」PC UI",
-            btn_list=[align_btn, reconnect_btn],
-        )
-        pc_group.addSettingCard(action_card)
+            close_game_card = SwitchSettingCard(
+                icon=FluentIcon.CLOSE,
+                title="定时结束后关闭游戏",
+                content="日常任务结束后自动关闭 PlayCover 中的绝区零",
+            )
+            close_game_card.setValue(initial_spec.close_game, emit_signal=False)
+            schedule_group.addSettingCard(close_game_card)
 
-        # 插到内容区最上方（HelpCard 之后）
-        content_widget.v_layout.insertWidget(1, pc_group)
-        return content_widget
+            sleep_card = SwitchSettingCard(
+                icon=FluentIcon.POWER_BUTTON,
+                title="定时结束后系统睡眠",
+                content="日常任务结束（并关闭游戏）后让 Mac 进入睡眠",
+            )
+            sleep_card.setValue(initial_spec.sleep, emit_signal=False)
+            schedule_group.addSettingCard(sleep_card)
 
-    mac_get_content.__zzz_mac_patched__ = True  # type: ignore[attr-defined]
-    SettingGameInterface.get_content_widget = mac_get_content
+            def _collect_spec() -> ScheduleSpec:
+                return ScheduleSpec(
+                    times=[time_card.line_edit.text().strip() or "05:00"],
+                    instance=instance_card.line_edit.text().strip(),
+                    close_game=bool(close_game_card.btn.isChecked()),
+                    sleep=bool(sleep_card.btn.isChecked()),
+                ).normalized()
+
+            def _refresh_subtitle(enabled: bool, spec: ScheduleSpec | None) -> None:
+                if enabled and spec is not None:
+                    schedule_group.card.setContent(f"已启用：{format_schedule_summary(spec)}")
+                else:
+                    schedule_group.card.setContent("未启用（通过 macOS launchd 在后台无头定时启动一条龙）")
+
+            def _apply_schedule(*, show_toast: bool = True) -> bool:
+                try:
+                    spec = _collect_spec()
+                    install_launch_agent(spec)
+                    enable_switch.setValue(True, emit_signal=False)
+                    _refresh_subtitle(True, spec)
+                    if show_toast:
+                        InfoBar.success(
+                            title="定时任务已更新",
+                            content=format_schedule_summary(spec),
+                            parent=self,
+                            duration=3500,
+                        )
+                    return True
+                except Exception as exc:
+                    InfoBar.error(
+                        title="设置定时任务失败",
+                        content=str(exc),
+                        parent=self,
+                        duration=5000,
+                    )
+                    return False
+
+            def _on_enable_changed(checked: bool) -> None:
+                if checked:
+                    if not _apply_schedule(show_toast=True):
+                        enable_switch.setValue(False, emit_signal=False)
+                else:
+                    try:
+                        remove_launch_agent()
+                        _refresh_subtitle(False, None)
+                        InfoBar.info(
+                            title="已停用定时任务",
+                            content="已从 macOS launchd 移除定时调度",
+                            parent=self,
+                            duration=3000,
+                        )
+                    except Exception as exc:
+                        InfoBar.error(title="停用失败", content=str(exc), parent=self, duration=5000)
+
+            enable_switch.value_changed.connect(_on_enable_changed)
+
+            save_btn = PushButton(text="保存并应用", icon=FluentIcon.SAVE, parent=self)
+            run_now_btn = PushButton(text="立即试跑", icon=FluentIcon.PLAY, parent=self)
+            open_log_btn = PushButton(text="打开日志目录", icon=FluentIcon.FOLDER, parent=self)
+
+            def _on_save_clicked() -> None:
+                _apply_schedule(show_toast=True)
+
+            def _on_run_now_clicked() -> None:
+                if not enable_switch.btn.isChecked() and not _apply_schedule(show_toast=False):
+                    return
+                try:
+                    kickstart_launch_agent()
+                    InfoBar.success(
+                        title="已触发后台试跑",
+                        content=f"日志位置：{get_logs_dir()}",
+                        parent=self,
+                        duration=4000,
+                    )
+                except Exception as exc:
+                    InfoBar.error(title="触发失败", content=str(exc), parent=self, duration=5000)
+
+            def _on_open_log_clicked() -> None:
+                log_dir = get_logs_dir()
+                log_dir.mkdir(parents=True, exist_ok=True)
+                subprocess.Popen(["open", str(log_dir)])
+
+            save_btn.clicked.connect(_on_save_clicked)
+            run_now_btn.clicked.connect(_on_run_now_clicked)
+            open_log_btn.clicked.connect(_on_open_log_clicked)
+
+            op_card = MultiPushSettingCard(
+                icon=FluentIcon.SETTING,
+                title="定时任务操作",
+                content="定时任务在锁屏睡眠时会在唤醒后自动补跑；如需定时自动唤醒可配合 pmset repeat wakeorpoweron",
+                btn_list=[save_btn, run_now_btn, open_log_btn],
+            )
+            schedule_group.addSettingCard(op_card)
+
+            top.add_widget(schedule_group)
+            return top
+
+        mac_get_widget_at_top.__zzz_mac_patched__ = True  # type: ignore[attr-defined]
+        OneDragonRunInterface.get_widget_at_top = mac_get_widget_at_top
 
 
 def _patch_qfluentwidgets_style_lifetime() -> None:

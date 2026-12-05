@@ -3,7 +3,6 @@ from __future__ import annotations
 import contextlib
 import logging
 import math
-import subprocess
 import time
 from typing import TYPE_CHECKING
 
@@ -12,6 +11,7 @@ from cv2.typing import MatLike
 
 from zzz_mac.bridge_client import BridgeClient, BridgeError
 from zzz_mac.config import MacBridgeConfig
+from zzz_mac.game_lifecycle import close_playcover_game
 from zzz_mac.maatools import MaaToolsClient, MaaToolsError
 from zzz_mac.playcover_gamepad import PlayCoverGamepadController
 from zzz_mac.playcover_keyboard import PlayCoverDesktopKeyboardController
@@ -23,6 +23,16 @@ if TYPE_CHECKING:
     from zzz_od.config.game_config import GameConfig
 
 logger = logging.getLogger("zzz_mac.controller")
+
+
+class _NoopScreenshotController:
+    """兼容上游 B 服登录流程对 screenshot_controller.init_screenshot 的调用。"""
+
+    def init_screenshot(self, _method: str) -> None:
+        return None
+
+    def cleanup(self) -> None:
+        return None
 
 
 def create_playcover_controller_class():
@@ -65,7 +75,7 @@ def create_playcover_controller_class():
             self.ds4_controller = PlayCoverGamepadController(self.bridge, profile="ds4")
             self.btn_controller = self.desktop_controller
             self.keyboard_controller = self.desktop_controller
-            self.screenshot_controller = None
+            self.screenshot_controller = _NoopScreenshotController()
             self.screenshot_method = "maatools"
 
             self.background_mode: bool = False
@@ -198,13 +208,22 @@ def create_playcover_controller_class():
                 if close_if_newly_connected and not was_connected:
                     self.bridge.close()
 
+        def ensure_session_active(self) -> None:
+            """在游戏刚启动并连上插件后确保自动化会话处于激活态。"""
+            if self.bridge.connected:
+                with contextlib.suppress(BridgeError):
+                    self.bridge.begin()
+
         def init_before_context_run(self) -> bool:
             self._apply_input_mode()
             ready = self.init_game_win()
-            if ready and self.bridge.connected:
-                with contextlib.suppress(BridgeError):
-                    self.bridge.begin()
-            return ready
+            if ready:
+                self.ensure_session_active()
+            else:
+                logger.info("游戏窗口尚未就绪，后续将由自动启动流程打开并进入游戏")
+            # 与上游 PcControllerBase 一致：即便游戏尚未打开也返回 True，
+            # 让 Operation 的 check_game_window -> OpenAndEnterGame 正常触发自动启动。
+            return True
 
         def on_run_pause(self) -> None:
             """任务暂停时释放自动化注入的按键，保持人工随时可介入。"""
@@ -452,19 +471,18 @@ def create_playcover_controller_class():
         def input_str(self, to_input: str, interval: float = 0.1) -> None:
             self.keyboard_controller.type(to_input, interval=interval)
 
-        def close_game(self) -> None:
-            pid = self.bridge.pid
-            with contextlib.suppress(Exception):
-                if self.bridge.connected:
-                    self.bridge.end()
-                    self.bridge.close()
-            try:
-                self.maatools.terminate()
-            except Exception as exc:
-                logger.warning("MaaTools TERM 失败，尝试通过 PID/进程名关闭: %s", exc)
-                if pid > 0:
-                    subprocess.run(["kill", "-TERM", str(pid)], check=False)
-            finally:
-                self.maatools.close()
+        def close_game(self, timeout: float = 15.0) -> None:
+            self.desktop_controller.reset()
+            self.xbox_controller.reset()
+            result = close_playcover_game(
+                self.mac_config,
+                maatools=self.maatools,
+                bridge=self.bridge,
+                timeout=timeout,
+            )
+            if result.closed:
+                logger.info("%s", result.message)
+            else:
+                logger.warning("%s", result.message)
 
     return ZPlayCoverController

@@ -181,6 +181,7 @@ def test_gui_patch_and_overlay_disabled_offscreen(tmp_path: Path) -> None:
     from PySide6.QtWidgets import QApplication
     from zzz_od.context.zzz_context import ZContext
     from zzz_od.gui.app import AppWindow, _init_error
+    from zzz_od.gui.view.one_dragon.zzz_one_dragon_run_interface import ZOneDragonRunInterface
     from zzz_od.gui.view.setting.setting_game_interface import SettingGameInterface
 
     assert _init_error is None
@@ -193,6 +194,8 @@ def test_gui_patch_and_overlay_disabled_offscreen(tmp_path: Path) -> None:
     sgi = SettingGameInterface(ctx)
     content = sgi.get_content_widget()
     assert content is not None
+    od_run = ZOneDragonRunInterface(ctx)
+    assert od_run.get_widget_at_top() is not None
     assert "绝区零" in win.windowTitle()
     win.close()
     for thread in win.findChildren(QThread):

@@ -27,6 +27,20 @@ else()
     )
 endif()
 
+find_program(ZZZ_VTOOL vtool
+    HINTS
+        /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin
+        /Library/Developer/CommandLineTools/usr/bin
+)
+if(NOT ZZZ_VTOOL)
+    execute_process(
+        COMMAND xcrun --find vtool
+        OUTPUT_VARIABLE ZZZ_VTOOL
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        COMMAND_ERROR_IS_FATAL ANY
+    )
+endif()
+
 function(configure_ios_plugin target)
     target_compile_features(${target} PRIVATE cxx_std_20)
     target_compile_options(${target} PRIVATE
@@ -151,7 +165,11 @@ set_target_properties(ZZZPlayCoverBridge PROPERTIES
     INSTALL_NAME_DIR "@rpath"
 )
 
+# PlayCover 进程运行在 PLATFORM_MACCATALYST (6)；由于需链接 iPhoneOS 预编译的 libil2cpp_*.a，
+# 链接完成后必须将最终 dylib 的 LC_BUILD_VERSION 平台转换为 maccatalyst 再签名，否则 dyld 拒绝加载。
 add_custom_command(TARGET ZZZPlayCoverBridge POST_BUILD
+    COMMAND "${ZZZ_VTOOL}" -set-build-version maccatalyst 15.0 18.0 -replace
+        -output "$<TARGET_FILE:ZZZPlayCoverBridge>" "$<TARGET_FILE:ZZZPlayCoverBridge>"
     COMMAND /usr/bin/codesign --force --sign - "$<TARGET_FILE:ZZZPlayCoverBridge>"
     VERBATIM
 )
@@ -217,4 +235,12 @@ if(BUILD_TESTING)
     target_compile_options(bridge_server_test PRIVATE -UNDEBUG)
     add_test(NAME bridge_server COMMAND bridge_server_test)
     set_tests_properties(bridge_server PROPERTIES TIMEOUT 15)
+
+    add_executable(plugin_dlopen_test
+        tests/cpp/plugin_dlopen_test.mm
+    )
+    configure_catalyst(plugin_dlopen_test)
+    add_dependencies(plugin_dlopen_test ZZZPlayCoverBridge)
+    add_test(NAME plugin_dlopen COMMAND plugin_dlopen_test "$<TARGET_FILE:ZZZPlayCoverBridge>")
+    set_tests_properties(plugin_dlopen PROPERTIES TIMEOUT 15)
 endif()

@@ -28,6 +28,81 @@ def _cmd_sync_upstream(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
     return 0
 
 
+def _find_vtool() -> str | None:
+    candidates = [
+        "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/vtool",
+        "/Library/Developer/CommandLineTools/usr/bin/vtool",
+        shutil.which("vtool") or "",
+    ]
+    for path in candidates:
+        if path and Path(path).is_file():
+            return path
+    try:
+        res = subprocess.run(
+            ["/usr/bin/xcrun", "--find", "vtool"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        found = res.stdout.strip()
+        if found and Path(found).is_file():
+            return found
+    except Exception:
+        pass
+    return None
+
+
+def _parse_vtool_platform(vtool_output: str) -> str | None:
+    for line in vtool_output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("platform "):
+            return stripped.split(None, 1)[1].strip().upper()
+    return None
+
+
+def _inspect_macho_platform(dylib_path: Path) -> str | None:
+    vtool = _find_vtool()
+    if not vtool or not dylib_path.is_file():
+        return None
+    try:
+        res = subprocess.run(
+            [vtool, "-show-build", str(dylib_path)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except Exception:
+        return None
+    return _parse_vtool_platform(res.stdout)
+
+
+def _ensure_maccatalyst_platform(dylib_path: Path) -> str | None:
+    """确保插件 Mach-O 的 LC_BUILD_VERSION 平台为 MACCATALYST，避免 PlayCover dyld 拒载。"""
+    platform = _inspect_macho_platform(dylib_path)
+    if platform == "MACCATALYST":
+        return platform
+
+    vtool = _find_vtool()
+    if not vtool:
+        return platform
+
+    subprocess.run(
+        [
+            vtool,
+            "-set-build-version",
+            "maccatalyst",
+            "15.0",
+            "18.0",
+            "-replace",
+            "-output",
+            str(dylib_path),
+            str(dylib_path),
+        ],
+        check=True,
+    )
+    return _inspect_macho_platform(dylib_path)
+
+
 def _path_status(path: Path, *, expect_dir: bool = False) -> str:
     try:
         exists = path.is_dir() if expect_dir else path.is_file()
@@ -83,7 +158,13 @@ def _cmd_doctor(_args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
     plugin_status = _path_status(user_plugin, expect_dir=False)
     if plugin_status == "MISSING":
         plugin_status = "WARN"
-    print(f"[{plugin_status}] PlayCover 已安装插件: {user_plugin}")
+    plugin_platform = _inspect_macho_platform(user_plugin) if plugin_status == "OK" else None
+    platform_note = f" (platform={plugin_platform})" if plugin_platform else ""
+    if plugin_platform and plugin_platform != "MACCATALYST":
+        plugin_status = "WARN"
+    print(f"[{plugin_status}] PlayCover 已安装插件: {user_plugin}{platform_note}")
+    if plugin_platform and plugin_platform != "MACCATALYST":
+        print("  -> 警告: 插件 Mach-O 平台不是 MACCATALYST，PlayCover 会拒绝加载，请重新运行 `zzz-mac install-plugin`")
 
     st = inspect_upstream(cfg.upstream_path)
     print(
@@ -137,8 +218,21 @@ def _cmd_install_plugin(_args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
         target_dir.mkdir(parents=True, exist_ok=True)
         dst = target_dir / src.name
         shutil.copy2(src, dst)
+        platform = _ensure_maccatalyst_platform(dst)
+        if platform and platform != "MACCATALYST":
+            print(
+                f"警告: {dst} 转换后 Mach-O 平台仍为 {platform}，PlayCover 可能无法加载",
+                file=sys.stderr,
+            )
+        subprocess.run(
+            ["/usr/bin/xattr", "-d", "com.apple.quarantine", str(dst)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
         subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(dst)], check=True)
-        print(f"已安装并签名: {dst}")
+        plat_text = f" [{platform}]" if platform else ""
+        print(f"已安装并签名{plat_text}: {dst}")
 
     print("安装完成，请完全退出并重新启动 PlayCover 中的《绝区零》。")
     return 0

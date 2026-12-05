@@ -1,0 +1,306 @@
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from zzz_mac.bridge_client import BridgeClient
+from zzz_mac.config import (
+    PLAYCOVER_CONTAINER,
+    MacBridgeConfig,
+    playcover_app_path,
+    read_playcover_settings,
+)
+from zzz_mac.maatools import MaaToolsClient
+from zzz_mac.patches import apply_runtime_patches
+from zzz_mac.upstream import ensure_upstream_cloned, inspect_upstream
+
+
+def _cmd_sync_upstream(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
+    target = Path(args.dir).resolve() if args.dir else cfg.upstream_path
+    path = ensure_upstream_cloned(target)
+    st = inspect_upstream(path)
+    print(f"上游仓库已就绪: {path} (HEAD={st.head_short}, clean={st.is_clean})")
+    return 0
+
+
+def _path_status(path: Path, *, expect_dir: bool = False) -> str:
+    try:
+        exists = path.is_dir() if expect_dir else path.is_file()
+        return "OK" if exists else "MISSING"
+    except PermissionError:
+        return "NO_ACCESS"
+    except OSError:
+        return "ERROR"
+
+
+def _cmd_doctor(_args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
+    print("=== ZZZOneDragonMac 环境自检 ===")
+    print(f"配置文件: bundle_id={cfg.bundle_id}, maatools={cfg.maatools_address}, profile={cfg.gamepad_profile}")
+
+    app_path = playcover_app_path(cfg.bundle_id)
+    app_status = _path_status(app_path, expect_dir=True)
+    print(f"[{app_status}] PlayCover 绝区零: {app_path}")
+
+    pc_settings = read_playcover_settings(cfg.bundle_id)
+    if pc_settings:
+        res = pc_settings.get("resolution")
+        maa_on = pc_settings.get("maaTools")
+        maa_port = pc_settings.get("maaToolsPort")
+        keymap = pc_settings.get("keymapping")
+        aspect = (
+            pc_settings.get("resizableAspectRatioType"),
+            pc_settings.get("resizableAspectRatioWidth"),
+            pc_settings.get("resizableAspectRatioHeight"),
+        )
+        print(f"[INFO] PlayCover 设置: resolution={res} (6=可调整大小), aspect={aspect}, maaTools={maa_on} (port={maa_port}), keymapping={keymap}")
+        if not maa_on:
+            print("  -> 提示: 请在社区版 PlayCover 绝区零设置 → 杂项中开启 MaaTools")
+        if res != 6:
+            print("  -> 提示: 建议将 PlayCover 分辨率设为“可调整大小 (16:9)”，再用 `zzz-mac align-window` 精准对齐 1920×1080")
+        if keymap:
+            print("  -> 提示: 建议关闭 PlayCover 键盘映射，避免与插件/触控冲突")
+    else:
+        print("[WARN] 未读取到 PlayCover 应用设置 plist")
+
+    dylib_status = _path_status(cfg.dylib_build_path, expect_dir=False)
+    print(f"[{dylib_status}] 本地插件产物: {cfg.dylib_build_path}")
+
+    user_plugin = (
+        PLAYCOVER_CONTAINER
+        / "PlayTools"
+        / "UserPlugins"
+        / cfg.bundle_id
+        / "libZZZPlayCoverBridge.dylib"
+    )
+    plugin_status = _path_status(user_plugin, expect_dir=False)
+    if plugin_status == "MISSING":
+        plugin_status = "WARN"
+    print(f"[{plugin_status}] PlayCover 已安装插件: {user_plugin}")
+
+    st = inspect_upstream(cfg.upstream_path)
+    print(
+        f"[{'OK' if st.exists and st.is_clean else 'WARN'}] 上游仓库: {cfg.upstream_path} "
+        f"(git={st.is_git_repo}, head={st.head_short or 'N/A'}, clean={st.is_clean})"
+    )
+
+    try:
+        bridge = BridgeClient(cfg.endpoint_path)
+        info = bridge.connect()
+        bridge.close()
+        win = info.get("window", {})
+        pad = info.get("gamepad", {})
+        print(
+            f"[OK] 插件在线: pid={info.get('pid')} "
+            f"gamepad={pad.get('profile')}({pad.get('vendor_name')}) "
+            f"window={win.get('ns_content_width')}x{win.get('ns_content_height')}pt "
+            f"scale={win.get('backing_scale_factor')} -> {win.get('pixel_width')}x{win.get('pixel_height')}px"
+        )
+    except Exception as exc:
+        print(f"[INFO] 插件未连接（游戏未运行或尚未加载插件）: {exc}")
+
+    try:
+        mt = MaaToolsClient(cfg.maatools_address, allowed_bundle_ids=(cfg.bundle_id,))
+        mt.connect()
+        print(f"[OK] MaaTools 在线: v{mt.protocol_version} bundle={mt.bundle_id} size={mt.width}x{mt.height}")
+        mt.close()
+    except Exception as exc:
+        print(f"[INFO] MaaTools 未连接（游戏未运行或未开启 MaaTools）: {exc}")
+
+    return 0
+
+
+def _cmd_install_plugin(_args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
+    src = cfg.dylib_build_path
+    if not src.is_file():
+        print(f"未找到编译产物 {src}，请先执行 cmake 构建", file=sys.stderr)
+        return 1
+
+    store_dir = PLAYCOVER_CONTAINER / "PlayTools" / "UserPlugins" / cfg.bundle_id
+    app_plugins_dir = playcover_app_path(cfg.bundle_id) / "Frameworks" / "UserPlugins"
+    if not playcover_app_path(cfg.bundle_id).is_dir():
+        print(f"未找到 PlayCover 绝区零应用目录: {playcover_app_path(cfg.bundle_id)}", file=sys.stderr)
+        return 1
+
+    for target_dir in (store_dir, app_plugins_dir):
+        target_dir.mkdir(parents=True, exist_ok=True)
+        dst = target_dir / src.name
+        shutil.copy2(src, dst)
+        subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(dst)], check=True)
+        print(f"已安装并签名: {dst}")
+
+    print("安装完成，请完全退出并重新启动 PlayCover 中的《绝区零》。")
+    return 0
+
+
+def _cmd_align_window(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
+    bridge = BridgeClient(cfg.endpoint_path)
+    try:
+        bridge.connect()
+        resp = bridge.align_window(
+            width=args.width,
+            height=args.height,
+            mode=args.mode,
+            lock_aspect=not args.free_aspect,
+            lock_size=args.lock_size,
+        )
+        print(json.dumps(resp, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        bridge.close()
+
+
+def _cmd_probe_gamepad(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
+    bridge = BridgeClient(cfg.endpoint_path)
+    try:
+        status = bridge.connect()
+        if args.profile:
+            bridge.set_profile(args.profile)
+        if args.reconnect:
+            bridge.reconnect_gamepad()
+        if args.key:
+            bridge.begin()
+            bridge.set_key(args.key, True)
+            time.sleep(args.duration)
+            bridge.set_key(args.key, False)
+            bridge.end()
+        status = bridge.status()
+        print(json.dumps(status, ensure_ascii=False, indent=2))
+        return 0
+    finally:
+        bridge.close()
+
+
+def _cmd_poc_capture(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
+    import cv2
+
+    addr = args.address or cfg.maatools_address
+    mt = MaaToolsClient(addr, allowed_bundle_ids=(cfg.bundle_id,))
+    try:
+        mt.connect()
+        print(f"MaaTools 已连接: v{mt.protocol_version}, bundle={mt.bundle_id}, size={mt.width}x{mt.height}")
+        latencies: list[float] = []
+        last_img = None
+        for _ in range(max(1, args.frames)):
+            t0 = time.perf_counter()
+            last_img = mt.screencap_rgb()
+            latencies.append((time.perf_counter() - t0) * 1000.0)
+        avg_ms = sum(latencies) / len(latencies)
+        fps = 1000.0 / avg_ms if avg_ms > 0 else 0.0
+        ratio = mt.width / mt.height if mt.height else 0.0
+        print(
+            f"抓图 {len(latencies)} 帧: 平均 {avg_ms:.1f} ms ({fps:.1f} FPS), "
+            f"宽高比={ratio:.4f} (16:9={16/9:.4f})"
+        )
+        if args.save and last_img is not None:
+            out_path = Path(args.save)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(out_path), cv2.cvtColor(last_img, cv2.COLOR_RGB2BGR))
+            print(f"已保存截图到: {out_path}")
+        return 0
+    finally:
+        mt.close()
+
+
+def _cmd_launch(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
+    if args.address:
+        cfg.maatools_address = args.address
+    apply_runtime_patches(cfg, include_gui=True)
+
+    import traceback
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    from qfluentwidgets import Theme, setTheme
+    from zzz_od.context.zzz_context import ZContext
+    from zzz_od.gui.app import AppWindow, CtxInitRunner, _init_error
+
+    if _init_error is not None:
+        print(_init_error, file=sys.stderr)
+        return 1
+
+    try:
+        QApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
+        app = QApplication(sys.argv)
+        app.setAttribute(Qt.ApplicationAttribute.AA_DontCreateNativeWidgetSiblings)
+
+        ctx = ZContext()
+        setTheme(Theme[ctx.custom_config.theme.upper()])
+
+        window = AppWindow(ctx)
+        window.show()
+        window.activateWindow()
+
+        init_runner = CtxInitRunner(ctx, window)
+        init_runner.start()
+
+        quit_code = app.exec()
+        ctx.after_app_shutdown()
+        return int(quit_code)
+    except Exception:
+        traceback.print_exc()
+        return 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="zzz-mac",
+        description="ZenlessZoneZero-OneDragon macOS (PlayCover) 启动与调试工具",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_sync = sub.add_parser("sync-upstream", help="拉取或检查纯净上游仓库 upstream/")
+    p_sync.add_argument("--dir", default="", help="指定上游仓库目录")
+
+    sub.add_parser("doctor", help="检查 PlayCover、插件、MaaTools 与上游状态")
+    sub.add_parser("install-plugin", help="将编译好的插件安装到 PlayCover 绝区零 UserPlugins 目录")
+
+    p_align = sub.add_parser("align-window", help="在 PlayCover 可调整大小模式下精确对齐窗口分辨率")
+    p_align.add_argument("--width", type=int, default=1920, help="目标宽度（默认 1920）")
+    p_align.add_argument("--height", type=int, default=1080, help="目标高度（默认 1080）")
+    p_align.add_argument("--mode", choices=["physical", "logical"], default="physical", help="physical=物理像素, logical=逻辑点")
+    p_align.add_argument("--free-aspect", action="store_true", help="不锁定 16:9 宽高比")
+    p_align.add_argument("--lock-size", action="store_true", help="对齐后锁定窗口尺寸防止误拖")
+
+    p_pad = sub.add_parser("probe-gamepad", help="探测插件虚拟手柄并发送可选测试按键")
+    p_pad.add_argument("--profile", choices=["xbox", "ds4"], default="", help="切换手柄类型")
+    p_pad.add_argument("--reconnect", action="store_true", help="重新派发控制器连接通知")
+    p_pad.add_argument("--key", default="", help="测试点按的键名，如 xbox_a")
+    p_pad.add_argument("--duration", type=float, default=0.1, help="测试按键按住时长（秒）")
+
+    p_cap = sub.add_parser("poc-capture", help="测试 MaaTools 截图帧率、分辨率与可选保存")
+    p_cap.add_argument("--address", default="", help="覆盖 MaaTools 地址，如 127.0.0.1:1717")
+    p_cap.add_argument("--frames", type=int, default=5, help="连续抓图帧数")
+    p_cap.add_argument("--save", default="", help="保存最后一帧截图路径")
+
+    p_launch = sub.add_parser("launch", help="挂载 1A 运行时补丁并启动原版 PySide6 界面")
+    p_launch.add_argument("--address", default="", help="覆盖 MaaTools 地址")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cfg = MacBridgeConfig.load()
+
+    dispatch = {
+        "sync-upstream": _cmd_sync_upstream,
+        "doctor": _cmd_doctor,
+        "install-plugin": _cmd_install_plugin,
+        "align-window": _cmd_align_window,
+        "probe-gamepad": _cmd_probe_gamepad,
+        "poc-capture": _cmd_poc_capture,
+        "launch": _cmd_launch,
+    }
+    return dispatch[args.command](args, cfg)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

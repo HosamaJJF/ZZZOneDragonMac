@@ -7,6 +7,7 @@ name = "zzz-one-dragon-mac"
 version = "0.1.0"
 description = "ZenlessZoneZero-OneDragon macOS (PlayCover) 外置适配层与虚拟手柄/分辨率插件"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11.9,<3.12"
 dependencies = [
     # 与上游 ZenlessZoneZero-OneDragon 保持一致的跨平台依赖（去除 Windows 独占包）

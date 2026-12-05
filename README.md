@@ -130,3 +130,11 @@ ctest --test-dir build --output-on-failure
 # Python 单元测试
 uv run pytest
 ```
+
+## 许可证（License）
+
+本项目采用 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 开源协议，与上游 [ZenlessZoneZero-OneDragon](https://github.com/OneDragon-Anything/ZenlessZoneZero-OneDragon) 及核心 GUI 依赖 [PySide6-Fluent-Widgets](https://github.com/zhiyiYo/PyQt-Fluent-Widgets) 保持许可兼容。
+
+第三方组件声明：
+- `third_party/unideskinput/` 基于 [UnideskInput](https://github.com/viatearz/UnideskInput)，遵循 MIT 协议并保留原始许可声明（见 `third_party/unideskinput/LICENSE`）。
+- 画面采集协议适配社区版 [PlayCover](https://github.com/hguandl/PlayCover) 的 `MaaTools` 接口。

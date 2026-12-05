@@ -10,11 +10,16 @@
    - 上游 `ZenlessZoneZero-OneDragon` 完整存放在 `upstream/` 中，不修改其任何磁盘文件，保留原版 PySide6 界面与自带的 Git 一键更新能力。
    - 启动时在内存中挂载 Windows 模块桩（`win32_shims.py`）与控制器替换（`patches.py`），将控制层切换为 `ZPlayCoverController`。
 2. **PlayCover 进程内插件 (`plugin/src/` + `third_party/unideskinput/` → `build/libZZZPlayCoverBridge.dylib`)**
-   - **PC 键鼠 UI 与后台原生键鼠输入（基于 MIT 协议的 [UnideskInput](https://github.com/viatearz/UnideskInput)）**：解锁 iOS 版《绝区零》内置的「键鼠」PC UI 与键位设置，向 Unity New Input System（`Mouse` / `Keyboard` `StateEvent`）、Legacy `Input` 与 `MouseToTouch` 直接注入后台鼠标移动、点击（含大世界 `LeftAlt` 解锁光标）、拖拽、滚轮、相对转向与键盘按键，且在自动化执行时自动隔离物理键鼠，断连或任务结束自动松开所有按键。
-   - **虚拟手柄注入**：保留 Apple `GameController.framework`（`GCController` / `GCExtendedGamepad`）虚拟 Xbox / DS4 控制器能力，可在 `config/mac_bridge.yml` 切换 `input_mode: hybrid`。
+   - **PC 键鼠 UI 与后台原生键鼠输入（基于 MIT 协议的 [UnideskInput](https://github.com/viatearz/UnideskInput)）**：解锁 iOS 版《绝区零》内置的「键鼠」PC UI 与键位设置，向 Unity New Input System（`Mouse` / `Keyboard` `StateEvent`）、Legacy `Input` 与 `MouseToTouch` 直接注入后台鼠标移动、点击（含大世界 `LeftAlt` 解锁光标）、拖拽、滚轮、相对转向与键盘按键；运行期间与停止后不锁定玩家物理键鼠，随时可手动介入，任务暂停/结束自动松开所有注入按键。
+   - **虚拟手柄按需接入**：保留 Apple `GameController.framework`（`GCController` / `GCExtendedGamepad`）虚拟 Xbox / DS4 控制器能力，默认待机不抢占 PC 键鼠模式，仅在 `input_mode: hybrid` 或主动探测时按需接入。
    - **动态分辨率窗口精确对齐**：针对《绝区零》新版适配动态窗口（`SceneDelegate` / `UIRequiresFullScreen=false`）导致 PlayCover 固定分辨率画面与窗口大小不一致的问题——在 PlayCover 中保持**可调整大小（16:9）**，由插件直接调用宿主 `NSWindow` 的 `setContentSize:` 与 `setContentAspectRatio:`，按当前显示器 `backingScaleFactor` 精确把内容区对齐到 `1920×1080` 物理像素（并支持锁定/解锁尺寸防止误拖）。
-3. **画面读取与后台触控 (`src/zzz_mac/maatools.py`)**
-   - 接入带 `MaaTools` 的社区版 [PlayCover](https://github.com/hguandl/PlayCover/releases)：通过 `SCRN` 获取 RGBA 帧并转为上游所需的 RGB 1920×1080 图像，同时用 `TUCH` 发送后台精确坐标点击与拖拽，用 `TERM` 关闭游戏。
+3. **画面读取、按进程音频捕获与启停管理**
+   - **画面与退出 (`src/zzz_mac/maatools.py`, `src/zzz_mac/game_lifecycle.py`)**：接入带 `MaaTools` 的社区版 [PlayCover](https://github.com/hguandl/PlayCover/releases)，通过 `SCRN` 获取 1920×1080 RGB 图像，自动拉起 PlayCover 绝区零并等待 MaaTools 与 PC 键鼠插件就绪，关闭游戏采用 `MaaTools TERM → SIGTERM → SIGKILL` 分级优雅退出并清理残留描述符。
+   - **战斗声音闪避 (`plugin/audio/` → `build/libZZZAudioTap.dylib`)**：基于 macOS 14.2+ CoreAudio Process Tap 按绝区零进程 PID 捕获游戏音频并重采样至 32kHz，无缝对接上游声音闪避模块。
+4. **无头运行、macOS 定时调度与 `.app` 就绪分层 (`src/zzz_mac/headless.py`, `scheduler.py`, `paths.py`)**
+   - 支持兼容原版启动器参数的无头一条龙运行（`run-onedragon` / `-o --close-game --sleep`），内置单实例互斥锁与 `caffeinate` 防空闲睡眠。
+   - 内置 macOS `launchd` 用户级定时任务管理（`zzz-mac schedule` 与 GUI「一条龙运行 → 定时每日运行（macOS）」）。
+   - 已将只读原生库/启动器与可写数据目录解耦（源码模式使用仓库目录，未来 `.app` 打包模式自动落盘至 `~/Library/Application Support/ZZZOneDragonMac`，支持 `ZZZ_MAC_DATA_DIR` 覆盖，确保后续覆盖更新 `.app` 即可更新启动器且不丢失配置与上游仓库）。
 
 ## 快速开始
 
@@ -65,7 +70,37 @@ uv run zzz-mac probe-gamepad
 
 # 启动完整绝区零一条龙 PySide6 界面（接入 PlayCover 控制器）
 uv run zzz-mac launch
+
+# 启动 / 优雅关闭 PlayCover 绝区零
+uv run zzz-mac start-game --wait
+uv run zzz-mac close-game
+
+# 探测单进程 CoreAudio 音频捕获（战斗声音闪避用）
+uv run zzz-mac probe-audio --duration 2.0
 ```
+
+### 4. 无头运行与每日定时执行（macOS `launchd`）
+
+支持类似 Windows 原版启动器的无头命令行参数，同时提供原生 macOS `launchd` 定时任务管理（也可以直接在 GUI 的「一条龙运行 → 定时每日运行（macOS）」卡片中可视化配置）：
+
+```bash
+# 无头执行一次一条龙日常，结束后关闭游戏（也兼容原版 `-o -c -i 1,2 --sleep` 写法）
+uv run zzz-mac run-onedragon --close-game
+uv run zzz-mac -o -c --instance 1,2 --sleep
+
+# 设置每天 05:00 自动无头执行日常并在完成后关闭游戏
+uv run zzz-mac schedule set --time 05:00 --close-game
+
+# 支持多个时间点与指定星期（如每周一、三、五 05:00 和 20:00，完成后关闭游戏并睡眠）
+uv run zzz-mac schedule set --time 05:00 --time 20:00 --weekday 周一,周三,周五 --close-game --sleep
+
+# 查看定时任务状态与日志路径 / 立即试跑一次 / 移除定时任务
+uv run zzz-mac schedule status
+uv run zzz-mac schedule run-now
+uv run zzz-mac schedule remove
+```
+
+> 提示：若 Mac 在计划时间处于睡眠状态，macOS `launchd` 会在唤醒后自动补跑；如需让 Mac 每天按时自动唤醒（接通电源时），可执行一次 `sudo pmset repeat wakeorpoweron MTWRFSU 04:58:00`。
 
 ## 运行测试
 

@@ -176,22 +176,27 @@ def create_playcover_controller_class():
 
             return self.maatools.connected
 
-        def align_game_window(self) -> dict | None:
+        def align_game_window(self, *, close_if_newly_connected: bool = False) -> dict | None:
             """在 PlayCover 可调整大小模式下将窗口精确对齐到目标 16:9 分辨率。"""
-            if not self.bridge.connected:
+            was_connected = self.bridge.connected
+            if not was_connected:
                 self.bridge.connect()
-            resp = self.bridge.align_window(
-                width=self.mac_config.target_width,
-                height=self.mac_config.target_height,
-                mode=self.mac_config.resize_mode,
-                lock_aspect=self.mac_config.lock_aspect,
-                lock_size=self.mac_config.lock_size,
-            )
-            if self.maatools.connected:
-                time.sleep(0.15)
-                with contextlib.suppress(Exception):
-                    self.maatools.refresh_size()
-            return resp
+            try:
+                resp = self.bridge.align_window(
+                    width=self.mac_config.target_width,
+                    height=self.mac_config.target_height,
+                    mode=self.mac_config.resize_mode,
+                    lock_aspect=self.mac_config.lock_aspect,
+                    lock_size=self.mac_config.lock_size,
+                )
+                if self.maatools.connected:
+                    time.sleep(0.15)
+                    with contextlib.suppress(Exception):
+                        self.maatools.refresh_size()
+                return resp
+            finally:
+                if close_if_newly_connected and not was_connected:
+                    self.bridge.close()
 
         def init_before_context_run(self) -> bool:
             self._apply_input_mode()
@@ -201,13 +206,27 @@ def create_playcover_controller_class():
                     self.bridge.begin()
             return ready
 
-        def cleanup_after_app_shutdown(self) -> None:
+        def on_run_pause(self) -> None:
+            """任务暂停时释放自动化注入的按键，保持人工随时可介入。"""
             self.desktop_controller.reset()
             self.xbox_controller.reset()
             if self.bridge.connected:
                 with contextlib.suppress(Exception):
                     self.bridge.end()
+
+        def on_run_resume(self) -> None:
+            """任务恢复时重新进入自动化会话（不锁定玩家物理键鼠）。"""
+            if self.bridge.connected:
+                with contextlib.suppress(Exception):
+                    self.bridge.begin()
+
+        def on_run_stop(self) -> None:
+            """任务停止或结束时释放所有注入按键并断开插件独占连接。"""
+            self.on_run_pause()
             self.bridge.close()
+
+        def cleanup_after_app_shutdown(self) -> None:
+            self.on_run_stop()
             self.maatools.close()
 
         def active_window(self) -> None:

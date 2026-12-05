@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import platform
@@ -9,8 +10,8 @@ import sys
 import threading
 from pathlib import Path
 
-from zzz_mac import __version__
 from zzz_mac.config import MacBridgeConfig, playcover_app_path
+from zzz_mac.upstream import find_git_executable
 from zzz_mac.win32_shims import install_win32_shims
 
 logger = logging.getLogger("zzz_mac.patches")
@@ -95,7 +96,32 @@ def _patch_cmd_utils() -> None:
     cmd_utils.hibernate_sys = mac_sleep_sys
 
 
-def _patch_app_utils() -> None:
+def _read_local_upstream_tag(upstream_dir: Path) -> str:
+    """读取上游仓库本地最近 tag（若有），失败返回空字符串。"""
+    if not (upstream_dir / ".git").exists():
+        return ""
+    try:
+        res = subprocess.run(
+            [find_git_executable(), "-C", str(upstream_dir), "describe", "--tags", "--abbrev=0"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0:
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _get_official_launcher_version(mac_config: MacBridgeConfig) -> str:
+    """返回跟随官方正式发布版同步的启动器版本号。"""
+    if mac_config.launcher_version:
+        return mac_config.launcher_version
+    return _read_local_upstream_tag(mac_config.upstream_path)
+
+
+def _patch_app_utils(mac_config: MacBridgeConfig) -> None:
     from one_dragon.utils import app_utils
 
     def mac_start_one_dragon(restart: bool) -> None:
@@ -105,8 +131,55 @@ def _patch_app_utils() -> None:
             sys.exit(0)
 
     app_utils.start_one_dragon = mac_start_one_dragon
-    app_utils.get_exe_version = lambda _exe_path: f"mac-{__version__}"
-    app_utils.get_launcher_version = lambda: f"mac-{__version__}"
+    app_utils.get_exe_version = lambda _exe_path: _get_official_launcher_version(mac_config)
+    app_utils.get_launcher_version = lambda: _get_official_launcher_version(mac_config)
+
+
+def _patch_update_service(mac_config: MacBridgeConfig) -> None:
+    """让启动器版本直接跟随官方正式发布版本，避免 macOS 弹窗要求下载 Windows .exe。"""
+    from one_dragon.envs.update_service import UpdateService
+    from one_dragon.utils.log_utils import log
+
+    version_lock = threading.Lock()
+
+    def mac_get_launcher_version_info(self, launcher_type):  # type: ignore[no-untyped-def]
+        with version_lock:
+            cached = self._launcher_version_cache.get(launcher_type)
+            if cached is not None:
+                return cached
+            try:
+                latest_stable, latest_beta = self.git_service.get_latest_tag()
+            except Exception:
+                log.error("获取最新启动器版本失败", exc_info=True)
+                latest_stable, latest_beta = "", ""
+
+            current_version = _get_official_launcher_version(mac_config)
+            # macOS 端通过源码启动器直接运行上游代码，默认在无破坏性改动前提下直接跟随官方正式发布版。
+            if latest_stable:
+                if mac_config.launcher_version != latest_stable:
+                    mac_config.launcher_version = latest_stable
+                    with contextlib.suppress(Exception):
+                        mac_config.save()
+                current_version = latest_stable
+
+            result = (current_version, latest_stable, latest_beta)
+            self._launcher_version_cache[launcher_type] = result
+            return result
+
+    def mac_apply_staged_launcher_update(self, launcher_type, staging_dir: Path) -> None:  # type: ignore[no-untyped-def]
+        # 避免将 Windows .exe 写入 upstream/；仅同步目标版本号并清理临时下载目录。
+        target_tag = staging_dir.name
+        if target_tag and target_tag != "latest":
+            mac_config.launcher_version = target_tag
+            with contextlib.suppress(Exception):
+                mac_config.save()
+        self._launcher_version_cache.pop(launcher_type, None)
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+    UpdateService.get_launcher_version_info = mac_get_launcher_version_info
+    UpdateService.detect_installed_launcher_type = staticmethod(lambda: "launcher")
+    UpdateService.is_launcher_installed = staticmethod(lambda launcher_type: launcher_type == "launcher")
+    UpdateService.apply_staged_launcher_update = mac_apply_staged_launcher_update
 
 
 def _patch_clipboard() -> None:
@@ -236,11 +309,40 @@ def _patch_enter_game(mac_config: MacBridgeConfig) -> None:
 
 
 def _patch_context_controller(mac_config: MacBridgeConfig) -> None:
+    from one_dragon.base.operation.application.application_run_context import (
+        ApplicationRunContextStateEventEnum,
+    )
     from zzz_od.context.zzz_context import ZContext
 
     from zzz_mac.playcover_controller import create_playcover_controller_class
 
     ZPlayCoverController = create_playcover_controller_class()
+
+    def _bind_run_lifecycle(ctx: ZContext) -> None:
+        if getattr(ctx, "_zzz_mac_lifecycle_bound", False):
+            return
+        bus = ctx.run_context.event_bus
+
+        def _on_pause(_event) -> None:
+            ctrl = getattr(ctx, "controller", None)
+            if ctrl is not None and hasattr(ctrl, "on_run_pause"):
+                ctrl.on_run_pause()
+
+        def _on_resume(_event) -> None:
+            ctrl = getattr(ctx, "controller", None)
+            if ctrl is not None and hasattr(ctrl, "on_run_resume"):
+                ctrl.on_run_resume()
+
+        def _on_stop(_event) -> None:
+            ctrl = getattr(ctx, "controller", None)
+            if ctrl is not None and hasattr(ctrl, "on_run_stop"):
+                ctrl.on_run_stop()
+
+        bus.listen_event(ApplicationRunContextStateEventEnum.PAUSE, _on_pause)
+        bus.listen_event(ApplicationRunContextStateEventEnum.RESUME, _on_resume)
+        bus.listen_event(ApplicationRunContextStateEventEnum.STOP, _on_stop)
+        bus.listen_event(ApplicationRunContextStateEventEnum.FINISHED, _on_stop)
+        ctx._zzz_mac_lifecycle_bound = True  # type: ignore[attr-defined]
 
     def mac_init_controller(self) -> None:
         if self.controller is not None:
@@ -252,6 +354,7 @@ def _patch_context_controller(mac_config: MacBridgeConfig) -> None:
             standard_height=self.project_config.screen_standard_height,
         )
         self.controller.set_window_title(self._get_win_title())
+        _bind_run_lifecycle(self)
 
     ZContext.init_controller = mac_init_controller
 
@@ -359,7 +462,8 @@ def _patch_gui_interfaces(mac_config: MacBridgeConfig) -> None:
                 InfoBar.warning(title="控制器未就绪", content="请等待初始化完成后重试", parent=self)
                 return
             try:
-                resp = ctrl.align_game_window() or {}
+                is_idle = self.ctx.run_context.is_context_stop
+                resp = ctrl.align_game_window(close_if_newly_connected=is_idle) or {}
                 px_w = resp.get("expected_pixel_width")
                 px_h = resp.get("expected_pixel_height")
                 InfoBar.success(
@@ -375,16 +479,22 @@ def _patch_gui_interfaces(mac_config: MacBridgeConfig) -> None:
             ctrl = getattr(self.ctx, "controller", None)
             if ctrl is None or not hasattr(ctrl, "bridge"):
                 return
+            was_connected = ctrl.bridge.connected
             try:
+                if not was_connected:
+                    ctrl.bridge.connect()
                 ctrl.bridge.reconnect_gamepad()
                 InfoBar.success(
                     title="已重新注册虚拟手柄",
-                    content="请在绝区零设置 → 输入中切换为手柄模式",
+                    content="如需切换手柄模式，可在绝区零设置 → 输入中选择手柄",
                     parent=self,
                     duration=4000,
                 )
             except Exception as exc:
                 InfoBar.error(title="连接插件失败", content=str(exc), parent=self, duration=5000)
+            finally:
+                if not was_connected and self.ctx.run_context.is_context_stop:
+                    ctrl.bridge.close()
 
         align_btn.clicked.connect(on_align_clicked)
         reconnect_btn.clicked.connect(on_reconnect_clicked)
@@ -402,6 +512,20 @@ def _patch_gui_interfaces(mac_config: MacBridgeConfig) -> None:
 
     mac_get_content.__zzz_mac_patched__ = True  # type: ignore[attr-defined]
     SettingGameInterface.get_content_widget = mac_get_content
+
+    from zzz_od.gui import app as zzz_gui_app
+
+    runner_cls = getattr(zzz_gui_app, "CheckVersionRunner", None)
+    if runner_cls is not None and not getattr(runner_cls.run, "__zzz_mac_patched__", False):
+        orig_runner_run = runner_cls.run
+
+        def mac_check_version_run(self) -> None:
+            with contextlib.suppress(Exception):
+                self.ctx.update_service.get_launcher_version_info("launcher")
+            orig_runner_run(self)
+
+        mac_check_version_run.__zzz_mac_patched__ = True  # type: ignore[attr-defined]
+        runner_cls.run = mac_check_version_run
 
 
 def _patch_frameless_offscreen_guard() -> None:
@@ -469,7 +593,8 @@ def apply_runtime_patches(
     os_utils.set_work_dir(upstream_dir)
 
     _patch_cmd_utils()
-    _patch_app_utils()
+    _patch_app_utils(cfg)
+    _patch_update_service(cfg)
     _patch_clipboard()
     _patch_vgamepad_flag()
     _patch_button_listener(cfg)

@@ -19,6 +19,8 @@ logger = logging.getLogger("zzz_mac.patches")
 
 _PATCHED = False
 _ACTIVE_CONFIG: MacBridgeConfig | None = None
+_CACHED_QT_STYLES: dict[str, object] = {}
+_CACHED_CUSTOM_MENU_STYLES: dict[int, object] = {}
 
 
 def attach_upstream_path(upstream_dir: Path) -> Path:
@@ -535,6 +537,63 @@ def _patch_gui_interfaces(mac_config: MacBridgeConfig) -> None:
     SettingGameInterface.get_content_widget = mac_get_content
 
 
+def _patch_qfluentwidgets_style_lifetime() -> None:
+    """修复 pyside6-fluent-widgets 菜单临时 QStyle 悬空指针崩溃（PySide6 6.11 + macOS SIGSEGV）。
+
+    RoundMenu.__initWidgets 执行 `self.setStyle(QStyleFactory.create("fusion"))`，
+    但 QWidget.setStyle 不接管 QStyle 所有权，Shiboken6 会在语句结束后立刻析构临时
+    QFusionStyle，导致 QStyleSheetStyle::base 变成悬空指针，在子菜单/下拉菜单关闭销毁
+    触发 clearFocus -> QStyleSheetStyle::event 时直接段错误崩溃。
+    """
+    try:
+        from PySide6.QtWidgets import QStyleFactory as QtStyleFactory
+        from qfluentwidgets.common import style_sheet as qfw_style_sheet
+        from qfluentwidgets.components.widgets import menu as qfw_menu
+        from shiboken6 import isValid
+    except Exception:
+        return
+
+    if getattr(qfw_menu.QStyleFactory, "__zzz_mac_patched__", False):
+        return
+
+    orig_style_factory = QtStyleFactory
+
+    class _CachedStyleFactory:
+        __zzz_mac_patched__ = True
+
+        @staticmethod
+        def create(key: str):
+            norm = str(key).lower()
+            cached = _CACHED_QT_STYLES.get(norm)
+            if cached is not None and isValid(cached):
+                return cached
+            style = orig_style_factory.create(key)
+            if style is not None:
+                _CACHED_QT_STYLES[norm] = style
+            return style
+
+        @staticmethod
+        def keys():
+            return orig_style_factory.keys()
+
+    qfw_menu.QStyleFactory = _CachedStyleFactory  # type: ignore[assignment]
+    qfw_style_sheet.QStyleFactory = _CachedStyleFactory  # type: ignore[assignment]
+
+    orig_custom_menu_style = qfw_menu.CustomMenuStyle
+    if not getattr(orig_custom_menu_style, "__zzz_mac_patched__", False):
+
+        def _cached_custom_menu_style(iconSize: int = 14):  # noqa: N803
+            cached = _CACHED_CUSTOM_MENU_STYLES.get(iconSize)
+            if cached is not None and isValid(cached):
+                return cached
+            style = orig_custom_menu_style(iconSize=iconSize)
+            _CACHED_CUSTOM_MENU_STYLES[iconSize] = style
+            return style
+
+        _cached_custom_menu_style.__zzz_mac_patched__ = True  # type: ignore[attr-defined]
+        qfw_menu.CustomMenuStyle = _cached_custom_menu_style  # type: ignore[assignment]
+
+
 def _patch_frameless_offscreen_guard() -> None:
     """在非 cocoa QPA 平台（如 offscreen 冒烟测试）跳过 qframelesswindow 的 NSView 强转，避免 SIGSEGV。"""
     try:
@@ -612,6 +671,7 @@ def apply_runtime_patches(
 
     if include_gui:
         _patch_overlay()
+        _patch_qfluentwidgets_style_lifetime()
         _patch_frameless_offscreen_guard()
         _patch_gui_interfaces(cfg)
 

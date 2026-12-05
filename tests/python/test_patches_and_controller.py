@@ -191,3 +191,84 @@ def test_gui_patch_and_overlay_disabled_offscreen(tmp_path: Path) -> None:
 
     st = inspect_upstream(_upstream_dir())
     assert st.is_clean is True, f"upstream 工作区被意外修改: {st.dirty_files}"
+
+
+@pytest.mark.skipif(not (_upstream_dir() / "src").is_dir(), reason="upstream/ 尚未拉取")
+def test_roundmenu_and_flyout_combobox_close_does_not_segfault(tmp_path: Path) -> None:
+    """回归测试：修复前 ComboBox/RoundMenu 关闭销毁时因临时 QFusionStyle 悬空指针直接 SIGSEGV。"""
+    import gc
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    cfg = MacBridgeConfig(
+        bundle_id="com.miHoYo.Nap",
+        maatools_address="127.0.0.1:1717",
+        upstream_dir=str(_upstream_dir()),
+        config_path=tmp_path / "mac_bridge.yml",
+    )
+    apply_runtime_patches(cfg, include_gui=True)
+
+    from one_dragon_qt.widgets.app_setting.app_notify_setting_flyout import (
+        AppNotifySettingFlyout,
+    )
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QAction
+    from PySide6.QtWidgets import QApplication, QWidget
+    from qfluentwidgets import ComboBox, RoundMenu
+    from zzz_od.context.zzz_context import ZContext
+
+    app = QApplication.instance() or QApplication([])
+    host = QWidget()
+    host.show()
+
+    # 1. ComboBox 下拉菜单聚焦后选择并关闭（原 100% 复现 SIGSEGV 路径）
+    cb = ComboBox(host)
+    cb.addItems(["选项 A", "选项 B", "选项 C"])
+    cb._showComboMenu()
+    gc.collect()
+    assert cb.dropMenu is not None
+    cb.dropMenu.view.setFocus()
+    cb.dropMenu._onItemClicked(cb.dropMenu.view.item(1))
+    app.processEvents()
+    gc.collect()
+    app.processEvents()
+
+    # 2. 多级 RoundMenu 子菜单选择并关闭（WA_DeleteOnClose）
+    root_menu = RoundMenu(parent=host)
+    root_menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    sub_menu = RoundMenu("子菜单", parent=root_menu)
+    triggered: list[str] = []
+    act = QAction("子项 1", sub_menu)
+    act.triggered.connect(lambda _checked=False: triggered.append("ok"))
+    sub_menu.addAction(act)
+    root_menu.addMenu(sub_menu)
+    root_menu.exec(QPoint(20, 20), ani=False)
+    sub_menu.exec(QPoint(80, 20), ani=False)
+    gc.collect()
+    sub_menu.view.setFocus()
+    sub_menu._onItemClicked(sub_menu.view.item(0))
+    app.processEvents()
+    gc.collect()
+    app.processEvents()
+    assert triggered == ["ok"]
+
+    # 3. 任务通知设置弹出框（TeachingTip -> AppNotifySettingFlyout -> ComboBox）
+    ctx = ZContext()
+    ctx.init_controller()
+    tip = AppNotifySettingFlyout.show_flyout(ctx, "mail", "邮件", host, parent=host)
+    flyout = tip.view
+    flyout.lifecycle_opt.combo_box._showComboMenu()
+    gc.collect()
+    drop = flyout.lifecycle_opt.combo_box.dropMenu
+    assert drop is not None
+    drop.view.setFocus()
+    drop._onItemClicked(drop.view.item(0))
+    app.processEvents()
+    tip.close()
+    app.processEvents()
+    gc.collect()
+    app.processEvents()
+
+    host.close()
+    host.deleteLater()
+    ctx.after_app_shutdown()
+    app.processEvents()

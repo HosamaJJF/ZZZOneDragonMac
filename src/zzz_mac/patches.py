@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 import logging
 import os
 import platform
@@ -10,8 +9,8 @@ import sys
 import threading
 from pathlib import Path
 
+from zzz_mac import __version__
 from zzz_mac.config import MacBridgeConfig, playcover_app_path
-from zzz_mac.upstream import find_git_executable
 from zzz_mac.win32_shims import install_win32_shims
 
 logger = logging.getLogger("zzz_mac.patches")
@@ -96,32 +95,11 @@ def _patch_cmd_utils() -> None:
     cmd_utils.hibernate_sys = mac_sleep_sys
 
 
-def _read_local_upstream_tag(upstream_dir: Path) -> str:
-    """读取上游仓库本地最近 tag（若有），失败返回空字符串。"""
-    if not (upstream_dir / ".git").exists():
-        return ""
-    try:
-        res = subprocess.run(
-            [find_git_executable(), "-C", str(upstream_dir), "describe", "--tags", "--abbrev=0"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if res.returncode == 0:
-            return res.stdout.strip()
-    except Exception:
-        pass
-    return ""
+def _mac_launcher_version() -> str:
+    return f"mac-{__version__}"
 
 
-def _get_official_launcher_version(mac_config: MacBridgeConfig) -> str:
-    """返回跟随官方正式发布版同步的启动器版本号。"""
-    if mac_config.launcher_version:
-        return mac_config.launcher_version
-    return _read_local_upstream_tag(mac_config.upstream_path)
-
-
-def _patch_app_utils(mac_config: MacBridgeConfig) -> None:
+def _patch_app_utils() -> None:
     from one_dragon.utils import app_utils
 
     def mac_start_one_dragon(restart: bool) -> None:
@@ -131,52 +109,26 @@ def _patch_app_utils(mac_config: MacBridgeConfig) -> None:
             sys.exit(0)
 
     app_utils.start_one_dragon = mac_start_one_dragon
-    app_utils.get_exe_version = lambda _exe_path: _get_official_launcher_version(mac_config)
-    app_utils.get_launcher_version = lambda: _get_official_launcher_version(mac_config)
+    app_utils.get_exe_version = lambda _exe_path: _mac_launcher_version()
+    app_utils.get_launcher_version = _mac_launcher_version
 
 
-def _patch_update_service(mac_config: MacBridgeConfig) -> None:
-    """让启动器版本直接跟随官方正式发布版本，避免 macOS 弹窗要求下载 Windows .exe。"""
+def _patch_update_service() -> None:
+    """macOS 端不使用 Windows .exe 启动器：展示当前 mac 版本并屏蔽启动器更新检查与下载。"""
     from one_dragon.envs.update_service import UpdateService
-    from one_dragon.utils.log_utils import log
-
-    version_lock = threading.Lock()
 
     def mac_get_launcher_version_info(self, launcher_type):  # type: ignore[no-untyped-def]
-        with version_lock:
-            cached = self._launcher_version_cache.get(launcher_type)
-            if cached is not None:
-                return cached
-            try:
-                latest_stable, latest_beta = self.git_service.get_latest_tag()
-            except Exception:
-                log.error("获取最新启动器版本失败", exc_info=True)
-                latest_stable, latest_beta = "", ""
-
-            current_version = _get_official_launcher_version(mac_config)
-            # macOS 端通过源码启动器直接运行上游代码，默认在无破坏性改动前提下直接跟随官方正式发布版。
-            if latest_stable:
-                if mac_config.launcher_version != latest_stable:
-                    mac_config.launcher_version = latest_stable
-                    with contextlib.suppress(Exception):
-                        mac_config.save()
-                current_version = latest_stable
-
-            result = (current_version, latest_stable, latest_beta)
-            self._launcher_version_cache[launcher_type] = result
-            return result
+        ver = _mac_launcher_version()
+        result = (ver, ver, ver)
+        self._launcher_version_cache[launcher_type] = result
+        return result
 
     def mac_apply_staged_launcher_update(self, launcher_type, staging_dir: Path) -> None:  # type: ignore[no-untyped-def]
-        # 避免将 Windows .exe 写入 upstream/；仅同步目标版本号并清理临时下载目录。
-        target_tag = staging_dir.name
-        if target_tag and target_tag != "latest":
-            mac_config.launcher_version = target_tag
-            with contextlib.suppress(Exception):
-                mac_config.save()
         self._launcher_version_cache.pop(launcher_type, None)
         shutil.rmtree(staging_dir, ignore_errors=True)
 
     UpdateService.get_launcher_version_info = mac_get_launcher_version_info
+    UpdateService.is_launcher_update_available = lambda self: False
     UpdateService.detect_installed_launcher_type = staticmethod(lambda: "launcher")
     UpdateService.is_launcher_installed = staticmethod(lambda launcher_type: launcher_type == "launcher")
     UpdateService.apply_staged_launcher_update = mac_apply_staged_launcher_update
@@ -513,20 +465,6 @@ def _patch_gui_interfaces(mac_config: MacBridgeConfig) -> None:
     mac_get_content.__zzz_mac_patched__ = True  # type: ignore[attr-defined]
     SettingGameInterface.get_content_widget = mac_get_content
 
-    from zzz_od.gui import app as zzz_gui_app
-
-    runner_cls = getattr(zzz_gui_app, "CheckVersionRunner", None)
-    if runner_cls is not None and not getattr(runner_cls.run, "__zzz_mac_patched__", False):
-        orig_runner_run = runner_cls.run
-
-        def mac_check_version_run(self) -> None:
-            with contextlib.suppress(Exception):
-                self.ctx.update_service.get_launcher_version_info("launcher")
-            orig_runner_run(self)
-
-        mac_check_version_run.__zzz_mac_patched__ = True  # type: ignore[attr-defined]
-        runner_cls.run = mac_check_version_run
-
 
 def _patch_frameless_offscreen_guard() -> None:
     """在非 cocoa QPA 平台（如 offscreen 冒烟测试）跳过 qframelesswindow 的 NSView 强转，避免 SIGSEGV。"""
@@ -593,8 +531,8 @@ def apply_runtime_patches(
     os_utils.set_work_dir(upstream_dir)
 
     _patch_cmd_utils()
-    _patch_app_utils(cfg)
-    _patch_update_service(cfg)
+    _patch_app_utils()
+    _patch_update_service()
     _patch_clipboard()
     _patch_vgamepad_flag()
     _patch_button_listener(cfg)

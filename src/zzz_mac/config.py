@@ -100,7 +100,6 @@ class MacBridgeConfig:
     enable_global_hotkeys: bool = False
     use_coreml_onnx: bool = False
     upstream_dir: str = ""
-    launcher_version: str = ""
     config_path: Path | None = field(default=None, repr=False, compare=False)
 
     def resolve_defaults(self) -> MacBridgeConfig:

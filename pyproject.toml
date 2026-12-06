@@ -18,7 +18,9 @@ dependencies = [
     "opencv-python==4.13.0.92",
     "pyautogui==0.9.54",
     "pynput==1.8.1",
-    "onnxruntime==1.24.4",
+    # 避开 1.24.x~1.25.x 在 Apple M4 (ARM SME) 下 ArmKleidiAI::MlasConv 的无界 TLS 缓存泄漏，
+    # 升级至已修复该问题的 1.32.0（同为 macosx_14_0_arm64，且 SME 推理提速约 1.8~2x）
+    "onnxruntime==1.32.0",
     "shapely==2.1.2",
     "pyclipper==1.4.0",
     "scipy==1.17.1",

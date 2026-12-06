@@ -290,3 +290,74 @@ def test_roundmenu_and_flyout_combobox_close_does_not_segfault(tmp_path: Path) -
     host.deleteLater()
     ctx.after_app_shutdown()
     app.processEvents()
+
+
+def test_operation_event_bus_cleanup_releases_completed_and_failed_ops(
+    tmp_path: Path,
+) -> None:
+    """回归测试：Operation 执行结束或初始化异常后应解除 run_context.event_bus 监听，防止实例与截图泄漏。"""
+    import gc
+    import weakref
+
+    from zzz_mac.paths import APP_NAME
+
+    upstream_dir = _upstream_dir()
+    if not (upstream_dir / "src").is_dir():
+        upstream_dir = Path.home() / "Library" / "Application Support" / APP_NAME / "upstream"
+    if not (upstream_dir / "src").is_dir():
+        pytest.skip("本地与用户数据目录均未找到 upstream/src")
+
+    cfg = MacBridgeConfig(
+        bundle_id="com.miHoYo.Nap",
+        maatools_address="127.0.0.1:1717",
+        upstream_dir=str(upstream_dir),
+        config_path=tmp_path / "mac_bridge.yml",
+    )
+    apply_runtime_patches(cfg, include_gui=False)
+
+    import numpy as np
+    from one_dragon.base.operation.application.application_run_context import (
+        ApplicationRunContextStateEnum,
+        ApplicationRunContextStateEventEnum,
+    )
+    from one_dragon.base.operation.operation import Operation
+    from one_dragon.base.operation.operation_node import operation_node
+    from zzz_od.context.zzz_context import ZContext
+
+    class _DummyOp(Operation):
+        def __init__(self, ctx: ZContext, *, fail_init: bool = False) -> None:
+            super().__init__(ctx, op_name="dummy_cleanup_op", need_check_game_win=False)
+            self._fail_init = fail_init
+
+        def handle_init(self) -> None:
+            self.last_screenshot = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            if self._fail_init:
+                raise RuntimeError("boom in handle_init")
+
+        @operation_node(name="done", is_start_node=True, screenshot_before_round=False)
+        def done_node(self):
+            return self.round_success()
+
+    ctx = ZContext()
+    ctx.init_controller()
+    bus = ctx.run_context.event_bus
+    base_pause = len(bus.callbacks.get(ApplicationRunContextStateEventEnum.PAUSE, []))
+    base_resume = len(bus.callbacks.get(ApplicationRunContextStateEventEnum.RESUME, []))
+
+    refs: list[weakref.ReferenceType[Operation]] = []
+    ctx.run_context._run_state = ApplicationRunContextStateEnum.RUNNING
+    try:
+        for i in range(10):
+            op = _DummyOp(ctx, fail_init=(i % 3 == 0))
+            refs.append(weakref.ref(op))
+            res = op.execute()
+            assert res.success is (i % 3 != 0)
+            del op
+
+        gc.collect()
+        assert len(bus.callbacks.get(ApplicationRunContextStateEventEnum.PAUSE, [])) == base_pause
+        assert len(bus.callbacks.get(ApplicationRunContextStateEventEnum.RESUME, [])) == base_resume
+        assert all(r() is None for r in refs)
+    finally:
+        ctx.run_context._run_state = ApplicationRunContextStateEnum.STOP
+        ctx.after_app_shutdown()

@@ -377,6 +377,48 @@ def _replace_operation_node(
     setattr(cls, method_name, new_func)
 
 
+def _patch_operation_event_bus_cleanup() -> None:
+    """修复上游 Operation 结束后未解除 ctx.run_context.event_bus 监听导致实例与截图永久泄漏。
+
+    上游 Operation._init_before_execute() 在 self.ctx.run_context.event_bus 注册了
+    PAUSE/RESUME 回调，但 after_operation_done() 仅调用了 self.ctx.unlisten_all_event(self)
+    （OneDragonContext 自身的总线），导致每个执行过的 Operation 及其 last_screenshot
+    （约 6.2 MB/张）永久滞留无法 GC。
+    """
+    from one_dragon.base.operation.operation import Operation
+
+    def _unlisten_run_context(op: Operation) -> None:
+        ctx = getattr(op, "ctx", None)
+        run_context = getattr(ctx, "run_context", None)
+        event_bus = getattr(run_context, "event_bus", None)
+        if event_bus is not None:
+            event_bus.unlisten_all_event(op)
+
+    if not getattr(Operation.after_operation_done, "__zzz_mac_patched__", False):
+        orig_after_done = Operation.after_operation_done
+
+        def mac_after_operation_done(self, result):  # type: ignore[no-untyped-def]
+            try:
+                return orig_after_done(self, result)
+            finally:
+                _unlisten_run_context(self)
+
+        mac_after_operation_done.__zzz_mac_patched__ = True  # type: ignore[attr-defined]
+        Operation.after_operation_done = mac_after_operation_done
+
+    if not getattr(Operation.execute, "__zzz_mac_patched__", False):
+        orig_execute = Operation.execute
+
+        def mac_execute(self):  # type: ignore[no-untyped-def]
+            try:
+                return orig_execute(self)
+            finally:
+                _unlisten_run_context(self)
+
+        mac_execute.__zzz_mac_patched__ = True  # type: ignore[attr-defined]
+        Operation.execute = mac_execute
+
+
 def _patch_enter_game(mac_config: MacBridgeConfig) -> None:
     from zzz_od.operation.enter_game import auto_hdr, open_game
 
@@ -1032,6 +1074,7 @@ def apply_runtime_patches(
     _patch_button_listener(cfg)
     _patch_onnx_providers(cfg)
     _patch_process_audio_capture()
+    _patch_operation_event_bus_cleanup()
     _patch_enter_game(cfg)
     _patch_context_controller(cfg)
 

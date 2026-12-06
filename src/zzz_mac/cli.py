@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -474,7 +475,7 @@ def _cmd_launch(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
 
     import traceback
 
-    from PySide6.QtCore import QLocale, Qt
+    from PySide6.QtCore import QLocale, Qt, QThread
     from PySide6.QtWidgets import QApplication
     from qfluentwidgets import FluentTranslator, Theme, setTheme
 
@@ -529,17 +530,33 @@ def _cmd_launch(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
         window.show()
         window.activateWindow()
 
+        def _shutdown_window_threads() -> None:
+            for thread in window.findChildren(QThread):
+                if hasattr(thread, "stop"):
+                    with contextlib.suppress(Exception):
+                        thread.stop()
+                thread.requestInterruption()
+                thread.quit()
+                thread.wait(5000)
+
         if os.environ.get("ZZZ_MAC_GUI_SMOKE_EXIT") == "1":
             ctx.init_controller()
             app.processEvents()
             window.close()
+            _shutdown_window_threads()
+            window.deleteLater()
             ctx.after_app_shutdown()
+            app.processEvents()
             return 0
 
         init_runner = CtxInitRunner(ctx, window)
         init_runner.start()
 
         quit_code = app.exec()
+        if init_runner.isRunning():
+            init_runner.quit()
+            init_runner.wait(5000)
+        _shutdown_window_threads()
         if ctx.controller is None:
             ctx.init_controller()
         ctx.after_app_shutdown()

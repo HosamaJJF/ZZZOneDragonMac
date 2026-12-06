@@ -15,6 +15,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from zzz_mac import __version__  # noqa: E402
+from zzz_mac.paths import APP_NAME as DATA_APP_NAME  # noqa: E402
 from zzz_mac.paths import AUDIO_TAP_DYLIB_NAME, BRIDGE_DYLIB_NAME  # noqa: E402
 from zzz_mac.plugin_sync import inspect_macho_platform  # noqa: E402
 
@@ -195,6 +196,18 @@ def embed_native_libraries_and_sign(app_path: Path, identity: str = "-") -> None
     _run(["/usr/bin/codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app_path)])
 
 
+def _resolve_upstream_dir() -> Path | None:
+    """优先使用仓库内 upstream/，若不存在则回退到 ~/Library/Application Support 下的 upstream/。"""
+    candidates = (
+        REPO_ROOT / "upstream",
+        Path.home() / "Library" / "Application Support" / DATA_APP_NAME / "upstream",
+    )
+    for candidate in candidates:
+        if (candidate / "src").is_dir():
+            return candidate
+    return None
+
+
 def smoke_test_app(app_path: Path) -> None:
     """对真实打包的 ZZZOneDragonMac.app 执行版本、doctor 路径与离屏 GUI 冒烟验证。"""
     exe = app_path / "Contents" / "MacOS" / "ZZZOneDragonMac"
@@ -210,8 +223,8 @@ def smoke_test_app(app_path: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="zzz_app_smoke_") as tmp:
         data_dir = Path(tmp) / "data"
         data_dir.mkdir(parents=True)
-        local_upstream = REPO_ROOT / "upstream"
-        if (local_upstream / "src").is_dir():
+        local_upstream = _resolve_upstream_dir()
+        if local_upstream is not None:
             os.symlink(local_upstream, data_dir / "upstream")
 
         env = os.environ.copy()
@@ -225,7 +238,7 @@ def smoke_test_app(app_path: Path) -> None:
             raise RuntimeError(f"doctor 未定位包内桥接插件:\n{doc.stdout}")
         print("[SMOKE OK] doctor 识别为 mode=app 且包内双 dylib 就绪")
 
-        if (local_upstream / "src").is_dir():
+        if local_upstream is not None:
             gui_env = env.copy()
             gui_env["ZZZ_MAC_GUI_SMOKE_EXIT"] = "1"
             gui = subprocess.run(
@@ -312,7 +325,12 @@ def main(argv: list[str] | None = None) -> int:
     if not args.skip_cmake:
         build_native_libraries(run_tests=True)
 
-    icon_src = REPO_ROOT / "upstream" / "assets" / "ui" / "logo.ico"
+    upstream_dir = _resolve_upstream_dir()
+    icon_src = (
+        upstream_dir / "assets" / "ui" / "logo.ico"
+        if upstream_dir is not None
+        else REPO_ROOT / "upstream" / "assets" / "ui" / "logo.ico"
+    )
     generate_icns(icon_src, ICON_ICNS_PATH)
 
     app_path = (DIST_DIR / APP_NAME) if args.skip_pyinstaller else build_pyinstaller_app()

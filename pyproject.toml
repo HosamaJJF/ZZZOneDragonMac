@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "zzz-one-dragon-mac"
-version = "0.1.0"
+version = "0.1.1"
 description = "ZenlessZoneZero-OneDragon macOS (PlayCover) 外置适配层与虚拟手柄/分辨率插件"
 readme = "README.md"
 license = { file = "LICENSE" }

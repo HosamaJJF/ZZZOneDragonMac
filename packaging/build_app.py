@@ -214,6 +214,11 @@ def smoke_test_app(app_path: Path) -> None:
     if not exe.is_file():
         raise RuntimeError(f"未找到 .app 主可执行文件: {exe}")
 
+    manifest_in_app = app_path / "Contents" / "Frameworks" / "module_manifest.py"
+    if not manifest_in_app.is_file():
+        raise RuntimeError(f"应用包内缺少运行时基准清单: {manifest_in_app}")
+    print(f"[SMOKE OK] 包内运行时清单就绪: {manifest_in_app}")
+
     ver = subprocess.run([str(exe), "-v"], capture_output=True, text=True, check=True)
     expected_ver = f"ZZZOneDragonMac mac-{__version__}"
     if expected_ver not in ver.stdout:

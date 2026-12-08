@@ -56,6 +56,9 @@ ctest --test-dir build --output-on-failure
 # 检查 PlayCover、插件（含 PC 键鼠就绪状态）、MaaTools 与上游仓库状态
 uv run zzz-mac doctor
 
+# 检查上游依赖策略、module_manifest 导入与 1A 猴补丁契约是否兼容（支持 --verbose / --json / --strict）
+uv run zzz-mac check-upstream
+
 # 一键将可调整大小的绝区零窗口内容区精确对齐到 1920×1080 物理像素并锁定 16:9
 uv run zzz-mac align-window --width 1920 --height 1080 --lock-size
 

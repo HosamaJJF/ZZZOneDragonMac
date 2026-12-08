@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -22,12 +23,21 @@ from zzz_mac import __version__ as APP_VERSION  # noqa: E402
 ICON_PATH = REPO_ROOT / "build" / "ZZZOneDragonMac.icns"
 icon_arg = str(ICON_PATH) if ICON_PATH.is_file() else None
 
-datas = []
+# 将 macOS 运行时基准清单作为 `_MEIPASS/module_manifest.py` 打入包内，
+# 供上游 runtime_compatibility.load_runtime_manifest() 在热更新前检查新增导入兼容性
+MODULE_MANIFEST_COPY = REPO_ROOT / "build" / "module_manifest.py"
+MODULE_MANIFEST_COPY.parent.mkdir(parents=True, exist_ok=True)
+shutil.copy2(REPO_ROOT / "packaging" / "runtime_manifest.py", MODULE_MANIFEST_COPY)
+
+datas = [
+    (str(MODULE_MANIFEST_COPY), "."),
+]
 datas += collect_data_files("certifi")
 datas += collect_data_files("qfluentwidgets")
 datas += collect_data_files("qframelesswindow")
 
 binaries = []
+binaries += collect_dynamic_libs("cryptography")
 binaries += collect_dynamic_libs("onnxruntime")
 binaries += collect_dynamic_libs("pygit2")
 
@@ -36,6 +46,7 @@ hiddenimports = [
     "yaml",
     "yaml._yaml",
     *collect_submodules("zzz_mac"),
+    *collect_submodules("cryptography"),
     *collect_submodules("qfluentwidgets"),
     *collect_submodules("qframelesswindow"),
     *collect_submodules("pygit2"),

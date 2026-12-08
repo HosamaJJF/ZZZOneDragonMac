@@ -331,6 +331,9 @@ def sync_upstream_on_startup(
         from one_dragon.utils import os_utils
         from one_dragon.utils.log_utils import log
 
+        from zzz_mac.patches import patch_runtime_compatibility
+
+        patch_runtime_compatibility()
         os_utils.set_work_dir(upstream_path)
         env_ctx = OneDragonEnvContext()
         if not env_ctx.env_config.auto_update_code:
@@ -359,6 +362,11 @@ def sync_upstream_on_startup(
         if sync_status is GitSyncStatus.UP_TO_DATE:
             log.info("启动代码检查完成: %s", message)
             return StartupSyncResult("up_to_date", False, message or "当前已是最新版本")
+
+        if sync_status is GitSyncStatus.RUNTIME_INCOMPATIBLE:
+            warn_msg = "新版本需要更新 macOS 启动器（ZZZOneDragonMac.app）才能使用，继续使用当前版本"
+            log.warning("启动自动更新已拦截（运行环境不兼容）: %s", message)
+            return StartupSyncResult("warning", False, warn_msg)
 
         warn_msg = f"{message}，继续使用当前版本"
         log.warning("启动自动更新代码未完成: %s", warn_msg)

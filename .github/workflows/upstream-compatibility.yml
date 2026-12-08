@@ -1,0 +1,142 @@
+name: Upstream Compatibility
+
+on:
+  schedule:
+    # 每天北京时间 10:00（UTC 02:00）自动巡检上游最新代码与依赖兼容性
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'packaging/**'
+      - 'src/zzz_mac/**'
+      - 'tools/check_upstream_compat.py'
+      - '.github/workflows/upstream-compatibility.yml'
+  pull_request:
+    paths:
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'packaging/**'
+      - 'src/zzz_mac/**'
+      - 'tools/check_upstream_compat.py'
+      - '.github/workflows/upstream-compatibility.yml'
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-compat-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-upstream-compatibility:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout ZZZOneDragonMac
+        uses: actions/checkout@v4
+
+      - name: Checkout latest upstream ZenlessZoneZero-OneDragon
+        uses: actions/checkout@v4
+        with:
+          repository: OneDragon-Anything/ZenlessZoneZero-OneDragon
+          ref: main
+          path: upstream
+          fetch-depth: 1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync macOS Python environment
+        run: uv sync --group dev
+
+      - name: Run upstream compatibility check
+        id: compat
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set +e
+          uv run python tools/check_upstream_compat.py \
+            --upstream-dir upstream \
+            --allow-network \
+            --report-file compat-report.txt
+          code=$?
+          echo "exit_code=${code}" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$(git -C upstream rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Run Python test suite
+        id: tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set +e
+          uv run pytest -q
+          code=$?
+          echo "exit_code=${code}" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Open or update compatibility issue on scheduled drift
+        if: >-
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+          (steps.compat.outputs.exit_code != '0' || steps.tests.outputs.exit_code != '0')
+        uses: actions/github-script@v7
+        env:
+          COMPAT_EXIT: ${{ steps.compat.outputs.exit_code }}
+          TESTS_EXIT: ${{ steps.tests.outputs.exit_code }}
+          UPSTREAM_SHA: ${{ steps.compat.outputs.upstream_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- zzz-mac-upstream-compat -->';
+            const report = fs.existsSync('compat-report.txt')
+              ? fs.readFileSync('compat-report.txt', 'utf8').trim()
+              : '(无报告输出)';
+            const { owner, repo } = context.repo;
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner,
+              repo,
+              state: 'open',
+              per_page: 100,
+            });
+            const existing = issues.find((issue) => (issue.body || '').includes(marker));
+            const body = [
+              marker,
+              '检测到上游 `OneDragon-Anything/ZenlessZoneZero-OneDragon` 最新代码与当前 macOS 启动器存在潜在不兼容，请评估是否需要跟进并发布新版 `ZZZOneDragonMac.app`：',
+              '',
+              `- 上游提交：\`${process.env.UPSTREAM_SHA}\``,
+              `- 兼容性检查退出码：\`${process.env.COMPAT_EXIT}\``,
+              `- pytest 退出码：\`${process.env.TESTS_EXIT}\``,
+              `- 运行记录：${process.env.RUN_URL}`,
+              '',
+              '```text',
+              report,
+              '```',
+            ].join('\n');
+
+            if (existing) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: existing.number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner,
+                repo,
+                title: '上游更新导致 macOS 启动器兼容性检查未通过',
+                body,
+              });
+            }
+
+      - name: Fail job if incompatible or tests failed
+        if: steps.compat.outputs.exit_code != '0' || steps.tests.outputs.exit_code != '0'
+        run: |
+          echo "Compatibility check exit=${{ steps.compat.outputs.exit_code }}, pytest exit=${{ steps.tests.outputs.exit_code }}"
+          exit 1

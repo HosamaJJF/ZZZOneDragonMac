@@ -25,6 +25,7 @@ dependencies = [
     "pyclipper==1.4.0",
     "scipy==1.17.1",
     "requests==2.34.2",
+    "cryptography==50.0.0",
     "gensim==4.4.0",
     "pygit2==1.19.3",
     "psutil==7.2.2",
@@ -61,3 +62,80 @@ target-version = "py311"
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "UP", "SIM"]
 ignore = ["E501"]
+
+[tool.zzz-mac.upstream-sync]
+# 最近一次人工核对对齐的上游 ZenlessZoneZero-OneDragon 提交
+upstream_commit = "25ccbf25ed60d1dbd6a2a9f16ccbee0e1e920e9c"
+# 纯 Windows 专属或上游 EXCLUDE_SRCPATHS 排除的可选服务依赖（若进入 module_manifest.py 会由导入检查报警）
+ignore_packages = [
+    "pywin32",
+    "vgamepad",
+    "soundcard",
+    "pyuac",
+    "mcp",
+    "uvicorn",
+]
+# macOS 适配层与打包管线自用依赖（不要求上游 pyproject.toml 声明）
+mac_only_packages = [
+    "pillow",
+]
+# 运行时 module_manifest 兼容性检查与开发巡检中忽略的 Windows / dev-only 导入前缀
+ignore_import_prefixes = [
+    "win32api",
+    "win32clipboard",
+    "win32con",
+    "win32gui",
+    "win32ui",
+    "win32process",
+    "winreg",
+    "pywintypes",
+    "pyuac",
+    "vgamepad",
+    "soundcard",
+    "ctypes.wintypes",
+    "matplotlib",
+    "polib",
+    "colorama",
+]
+# 启动器协议、运行环境与 1A 猴补丁挂钩的上游关键文件/目录监视清单
+watchlist = [
+    "pyproject.toml",
+    "config/project.yml",
+    "config/repository.yml",
+    "deploy/",
+    "src/one_dragon/launcher/",
+    "src/zzz_od/win_exe/",
+    "src/one_dragon/envs/runtime_compatibility.py",
+    "src/one_dragon/envs/update_service.py",
+    "src/one_dragon/envs/git_service.py",
+    "src/one_dragon/utils/app_utils.py",
+    "src/one_dragon/utils/cmd_utils.py",
+    "src/one_dragon/utils/i18_utils.py",
+    "src/one_dragon/utils/process_audio_capture.py",
+    "src/one_dragon/base/controller/pc_clipboard.py",
+    "src/one_dragon/base/controller/pc_button/",
+    "src/one_dragon/base/operation/operation.py",
+    "src/one_dragon/base/operation/operation_node.py",
+    "src/one_dragon/base/operation/one_dragon_finalizer.py",
+    "src/one_dragon/base/operation/application/application_run_context.py",
+    "src/one_dragon/yolo/onnx_model_loader.py",
+    "src/onnxocr/inference_engine.py",
+    "src/one_dragon_qt/overlay/utils/win32_utils.py",
+    "src/one_dragon_qt/view/one_dragon/one_dragon_run_interface.py",
+    "src/one_dragon_qt/view/resource_management_interface.py",
+    "src/one_dragon_qt/view/setting/setting_custom_interface.py",
+    "src/zzz_od/context/zzz_context.py",
+    "src/zzz_od/controller/zzz_pc_controller.py",
+    "src/zzz_od/operation/enter_game/open_game.py",
+    "src/zzz_od/operation/enter_game/auto_hdr.py",
+    "src/zzz_od/auto_battle/auto_battle_dodge_context.py",
+    "src/zzz_od/gui/app.py",
+    "src/zzz_od/gui/view/setting/setting_game_interface.py",
+]
+
+[tool.zzz-mac.upstream-sync.overrides.onnxruntime-directml]
+mac_package = "onnxruntime"
+policy = "at_least"
+min_version = "1.32.0"
+upstream_baseline = "1.24.4"
+reason = "避开 1.24.x~1.25.x 在 Apple M4 (ARM SME) 下 ArmKleidiAI::MlasConv 的无界 TLS 缓存泄漏"

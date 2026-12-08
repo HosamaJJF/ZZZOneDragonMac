@@ -178,6 +178,8 @@ def _patch_app_utils() -> None:
 
     def mac_start_one_dragon(restart: bool) -> None:
         env = os.environ.copy()
+        # 重启冻结应用时必须重新初始化 PyInstaller 运行时，避免复用即将退出的父进程环境（对齐上游 #2908）
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
         # 刚完成界面内代码同步并点击「立即重启」时，跳过新进程的重复启动拉取
         env[ENV_SKIP_AUTO_UPDATE] = "1"
         subprocess.Popen(get_self_launch_command("launch"), env=env)
@@ -208,6 +210,28 @@ def _patch_update_service() -> None:
     UpdateService.detect_installed_launcher_type = staticmethod(lambda: "launcher")
     UpdateService.is_launcher_installed = staticmethod(lambda launcher_type: launcher_type == "launcher")
     UpdateService.apply_staged_launcher_update = mac_apply_staged_launcher_update
+
+
+def patch_runtime_compatibility() -> None:
+    """将上游 module_manifest 兼容性检查适配为 macOS 口径（过滤 Windows/dev 导入，拦截真实缺失依赖）。"""
+    from one_dragon.envs import git_service as od_git_service
+    from one_dragon.envs import runtime_compatibility as od_rc
+
+    from zzz_mac.upstream_compat import check_mac_manifest_compatible
+
+    if not getattr(od_rc.check_manifest_compatible, "__zzz_mac_patched__", False):
+
+        def mac_check_manifest_compatible(
+            local_manifest: bytes,
+            target_manifest: bytes,
+        ) -> bool:
+            return check_mac_manifest_compatible(local_manifest, target_manifest)
+
+        mac_check_manifest_compatible.__zzz_mac_patched__ = True  # type: ignore[attr-defined]
+        od_rc.check_manifest_compatible = mac_check_manifest_compatible
+
+    # git_service.py 通过 `from ... import check_manifest_compatible` 按值绑定，需同步替换
+    od_git_service.check_manifest_compatible = od_rc.check_manifest_compatible
 
 
 def _patch_clipboard() -> None:
@@ -1069,6 +1093,7 @@ def apply_runtime_patches(
     _patch_cmd_utils()
     _patch_app_utils()
     _patch_update_service()
+    patch_runtime_compatibility()
     _patch_clipboard()
     _patch_vgamepad_flag()
     _patch_button_listener(cfg)

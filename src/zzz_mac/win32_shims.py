@@ -180,8 +180,15 @@ def install_win32_shims() -> list[str]:
         installed.append("ctypes.WinDLL")
 
     for mod_name, attrs in specs.items():
-        if mod_name not in sys.modules:
+        existing = sys.modules.get(mod_name)
+        if existing is None:
             sys.modules[mod_name] = _make_stub_module(mod_name, attrs)
             installed.append(mod_name)
+        elif mod_name == "pygetwindow":
+            # 若真实 pygetwindow 已在 macOS 下先被导入，补齐其缺失的 Win32 占位符号
+            for attr_name, attr_val in attrs.items():
+                if not hasattr(existing, attr_name):
+                    setattr(existing, attr_name, attr_val)
+                    installed.append(f"{mod_name}.{attr_name}")
 
     return installed

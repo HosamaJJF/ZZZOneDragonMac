@@ -58,6 +58,30 @@ def _cmd_sync_upstream(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
     return 0
 
 
+def _cmd_check_upstream(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
+    from zzz_mac.paths import APP_NAME
+    from zzz_mac.upstream_compat import run_upstream_compatibility_check
+
+    if args.upstream_dir:
+        upstream_dir = Path(args.upstream_dir).expanduser().resolve()
+    elif (cfg.upstream_path / "pyproject.toml").is_file():
+        upstream_dir = cfg.upstream_path
+    else:
+        fallback = Path.home() / "Library" / "Application Support" / APP_NAME / "upstream"
+        upstream_dir = fallback if (fallback / "pyproject.toml").is_file() else cfg.upstream_path
+
+    report = run_upstream_compatibility_check(
+        upstream_dir,
+        skip_contracts=bool(args.skip_contracts),
+        allow_network=bool(args.allow_network),
+    )
+    if args.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(report.format_text(verbose=bool(args.verbose)))
+    return report.exit_code(strict=bool(args.strict))
+
+
 def _path_status(path: Path, *, expect_dir: bool = False) -> str:
     try:
         exists = path.is_dir() if expect_dir else path.is_file()
@@ -540,6 +564,35 @@ def _cmd_launch(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
                 thread.wait(5000)
 
         if os.environ.get("ZZZ_MAC_GUI_SMOKE_EXIT") == "1":
+            from zzz_mac.paths import is_frozen_app
+
+            if is_frozen_app():
+                from one_dragon.envs import git_service as od_git_service
+                from one_dragon.envs.runtime_compatibility import load_runtime_manifest
+                from one_dragon.mys import mys_signing
+
+                local_manifest = load_runtime_manifest()
+                if not local_manifest:
+                    raise RuntimeError("冻结 .app 未加载到 _MEIPASS/module_manifest.py")
+                up_manifest = cfg.upstream_path / "deploy" / "module_manifest.py"
+                if up_manifest.is_file() and not od_git_service.check_manifest_compatible(
+                    local_manifest,
+                    up_manifest.read_bytes(),
+                ):
+                    raise RuntimeError("冻结 .app 与当前上游 deploy/module_manifest.py 不兼容")
+                if not od_git_service.check_manifest_compatible(
+                    local_manifest,
+                    b"import win32api\nimport vgamepad\nfrom ctypes import wintypes\n",
+                ):
+                    raise RuntimeError("冻结 .app 误拦截了 Windows 专属导入")
+                if od_git_service.check_manifest_compatible(
+                    local_manifest,
+                    b"import _zzz_mac_nonexistent_pkg_smoke_test\n",
+                ):
+                    raise RuntimeError("冻结 .app 未拦截缺失的新增依赖")
+                if not mys_signing.rsa_encrypt("smoke"):
+                    raise RuntimeError("冻结 .app 中 cryptography RSA 加密冒烟失败")
+
             ctx.init_controller()
             app.processEvents()
             window.close()
@@ -594,6 +647,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_sync = sub.add_parser("sync-upstream", help="拉取或检查纯净上游仓库 upstream/")
     p_sync.add_argument("--dir", default="", help="指定上游仓库目录")
+
+    p_check = sub.add_parser(
+        "check-upstream",
+        help="检查上游依赖策略、module_manifest 导入与 1A 补丁契约兼容性",
+    )
+    p_check.add_argument("--upstream-dir", default="", help="指定上游仓库目录（默认自动定位）")
+    p_check.add_argument("--json", action="store_true", help="以 JSON 格式输出检查报告")
+    p_check.add_argument("--verbose", action="store_true", help="输出包含通过项的详细报告")
+    p_check.add_argument("--strict", action="store_true", help="存在告警（warn）时也返回非零退出码")
+    p_check.add_argument("--skip-contracts", action="store_true", help="仅检查依赖与模块清单，跳过上游源码契约导入")
+    p_check.add_argument("--allow-network", action="store_true", help="浅克隆缺少基线提交时允许调用 GitHub Compare API 检查敏感文件变更")
 
     sub.add_parser("doctor", help="检查 PlayCover、插件、MaaTools、定时任务与上游状态")
     sub.add_parser("install-plugin", help="将编译好的插件安装到 PlayCover 绝区零 UserPlugins 目录")
@@ -721,6 +785,7 @@ def main(argv: list[str] | None = None) -> int:
 
     dispatch = {
         "sync-upstream": _cmd_sync_upstream,
+        "check-upstream": _cmd_check_upstream,
         "doctor": _cmd_doctor,
         "install-plugin": _cmd_install_plugin,
         "start-game": _cmd_start_game,

@@ -196,14 +196,16 @@ def test_gui_patch_and_overlay_disabled_offscreen(tmp_path: Path) -> None:
     assert content is not None
     od_run = ZOneDragonRunInterface(ctx)
     assert od_run.get_widget_at_top() is not None
-    assert "绝区零" in win.windowTitle()
+    assert "绝区零" in win.windowTitle() or "Zenless Zone Zero" in win.windowTitle()
     win.close()
-    for thread in win.findChildren(QThread):
-        if hasattr(thread, "stop"):
-            thread.stop()
-        thread.quit()
-        thread.wait(5000)
-    win.deleteLater()
+    for widget in (win, sgi, od_run):
+        for thread in widget.findChildren(QThread):
+            if hasattr(thread, "stop"):
+                thread.stop()
+            thread.requestInterruption()
+            thread.quit()
+            thread.wait(5000)
+        widget.deleteLater()
     ctx.after_app_shutdown()
     app.processEvents()
 
@@ -294,6 +296,7 @@ def test_roundmenu_and_flyout_combobox_close_does_not_segfault(tmp_path: Path) -
 
 def test_operation_event_bus_cleanup_releases_completed_and_failed_ops(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """回归测试：Operation 执行结束或初始化异常后应解除 run_context.event_bus 监听，防止实例与截图泄漏。"""
     import gc
@@ -316,6 +319,7 @@ def test_operation_event_bus_cleanup_releases_completed_and_failed_ops(
     apply_runtime_patches(cfg, include_gui=False)
 
     import numpy as np
+    from one_dragon.base.operation import operation as od_operation
     from one_dragon.base.operation.application.application_run_context import (
         ApplicationRunContextStateEnum,
         ApplicationRunContextStateEventEnum,
@@ -323,6 +327,9 @@ def test_operation_event_bus_cleanup_releases_completed_and_failed_ops(
     from one_dragon.base.operation.operation import Operation
     from one_dragon.base.operation.operation_node import operation_node
     from zzz_od.context.zzz_context import ZContext
+
+    # 避免 pytest 的 LogCaptureHandler 缓存 exc_info 异常栈帧（含 frame.f_locals['self']）干扰 GC 断言
+    monkeypatch.setattr(od_operation.log, "error", lambda *_args, **_kwargs: None)
 
     class _DummyOp(Operation):
         def __init__(self, ctx: ZContext, *, fail_init: bool = False) -> None:

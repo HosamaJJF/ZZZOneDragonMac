@@ -12,6 +12,7 @@ on:
       - 'uv.lock'
       - 'packaging/**'
       - 'src/zzz_mac/**'
+      - 'tests/python/**'
       - 'tools/check_upstream_compat.py'
       - '.github/workflows/upstream-compatibility.yml'
   pull_request:
@@ -20,6 +21,7 @@ on:
       - 'uv.lock'
       - 'packaging/**'
       - 'src/zzz_mac/**'
+      - 'tests/python/**'
       - 'tools/check_upstream_compat.py'
       - '.github/workflows/upstream-compatibility.yml'
 
@@ -53,6 +55,14 @@ jobs:
 
       - name: Sync macOS Python environment
         run: uv sync --group dev
+
+      - name: Build native dylibs and run CTest
+        run: |
+          brew list cmake >/dev/null 2>&1 || brew install cmake
+          brew list ninja >/dev/null 2>&1 || brew install ninja
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build
+          ctest --test-dir build --output-on-failure
 
       - name: Run upstream compatibility check
         id: compat

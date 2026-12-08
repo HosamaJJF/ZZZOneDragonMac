@@ -71,8 +71,9 @@ const char* CursorLockStateName(unideskinput::CursorLockMode mode)
     switch (mode) {
     case unideskinput::CursorLockMode::None: return "none";
     case unideskinput::CursorLockMode::Locked: return "locked";
+    case unideskinput::CursorLockMode::Confined: return "confined";
     }
-    return "confined";
+    return "none";
 }
 #endif
 

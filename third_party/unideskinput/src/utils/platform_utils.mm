@@ -50,16 +50,41 @@ bool PlatformUtils::IsMac() {
   return is_mac;
 }
 
-static UIView* unity_view_ = nil;
+static __weak UIView* unity_view_ = nil;
+
+static UIView* FindUnityViewInHierarchy(UIView* root) {
+  if (root == nil) {
+    return nil;
+  }
+  Class unity_cls = objc_getClass("UnityView");
+  if ((unity_cls != Nil && [root isKindOfClass:unity_cls]) ||
+      [NSStringFromClass([root class]) isEqualToString:@"UnityView"]) {
+    return root;
+  }
+  for (UIView* child in root.subviews) {
+    UIView* found = FindUnityViewInHierarchy(child);
+    if (found != nil) {
+      return found;
+    }
+  }
+  return nil;
+}
 
 static UIView* FindUnityView() {
   NSSet<UIScene*>* scenes = UIApplication.sharedApplication.connectedScenes;
   for (UIScene* scene in scenes) {
-    if ([scene isKindOfClass:[UIWindowScene class]]) {
-      UIWindow* window = ((UIWindowScene*)scene).windows.firstObject;
-      UIView* view = window.rootViewController.view;
-      if ([NSStringFromClass([view class]) isEqualToString:@"UnityView"]) {
-        return view;
+    if (![scene isKindOfClass:[UIWindowScene class]]) {
+      continue;
+    }
+    UIWindowScene* window_scene = (UIWindowScene*)scene;
+    for (UIWindow* window in window_scene.windows) {
+      UIView* found = FindUnityViewInHierarchy(window.rootViewController.view);
+      if (found != nil) {
+        return found;
+      }
+      found = FindUnityViewInHierarchy(window);
+      if (found != nil) {
+        return found;
       }
     }
   }
@@ -67,10 +92,22 @@ static UIView* FindUnityView() {
 }
 
 UIView* PlatformUtils::GetUnityView() {
-  if (unity_view_ == nil) {
-    unity_view_ = FindUnityView();
+  UIView* cached = unity_view_;
+  if (cached != nil && cached.window != nil) {
+    return cached;
   }
-  return unity_view_;
+  UIView* found = FindUnityView();
+  if (found != nil) {
+    unity_view_ = found;
+    return found;
+  }
+  return cached;
+}
+
+void PlatformUtils::SetUnityView(UIView* view) {
+  if (view != nil) {
+    unity_view_ = view;
+  }
 }
 
 bool PlatformUtils::IsUnityViewInUIWindow() {
@@ -133,25 +170,137 @@ std::vector<int> PlatformUtils::SearchBytesInFile(const char* path,
   return results;
 }
 
-static id FindMainWindow() {
-  id application = [objc_getClass("NSApplication") valueForKey:@"sharedApplication"];
-  NSArray* windows = (NSArray*)[application valueForKey:@"windows"];
-  return windows.firstObject;
+static bool IsPreferencesNSWindow(id window) {
+  if (window == nil) {
+    return false;
+  }
+  SEL sel_autosave = sel_registerName("frameAutosaveName");
+  if ([window respondsToSelector:sel_autosave]) {
+    id name = ((id (*)(id, SEL))objc_msgSend)(window, sel_autosave);
+    if ([name isKindOfClass:[NSString class]] &&
+        [(NSString*)name isEqualToString:@"Preferences"]) {
+      return true;
+    }
+  }
+  SEL sel_delegate = sel_registerName("delegate");
+  if ([window respondsToSelector:sel_delegate]) {
+    id delegate = ((id (*)(id, SEL))objc_msgSend)(window, sel_delegate);
+    if (delegate != nil &&
+        [NSStringFromClass([delegate class]) isEqualToString:@"UINSPreferences"]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static id SharedNSApplication() {
+  Class cls = objc_getClass("NSApplication");
+  if (cls == Nil) {
+    return nil;
+  }
+  SEL sel_shared = sel_registerName("sharedApplication");
+  if (![cls respondsToSelector:sel_shared]) {
+    return nil;
+  }
+  return ((id (*)(id, SEL))objc_msgSend)(cls, sel_shared);
+}
+
+id PlatformUtils::FindGameNSWindow() {
+  if (!IsMac()) {
+    return nil;
+  }
+  id application = SharedNSApplication();
+  if (application == nil) {
+    return nil;
+  }
+
+  SEL sel_content_view = sel_registerName("contentView");
+  auto is_valid_game_window = [&](id win) -> bool {
+    if (win == nil || IsPreferencesNSWindow(win)) {
+      return false;
+    }
+    if (![win respondsToSelector:sel_content_view]) {
+      return false;
+    }
+    return ((id (*)(id, SEL))objc_msgSend)(win, sel_content_view) != nil;
+  };
+
+  SEL sel_key = sel_registerName("keyWindow");
+  if ([application respondsToSelector:sel_key]) {
+    id key_win = ((id (*)(id, SEL))objc_msgSend)(application, sel_key);
+    if (is_valid_game_window(key_win)) {
+      return key_win;
+    }
+  }
+
+  SEL sel_main = sel_registerName("mainWindow");
+  if ([application respondsToSelector:sel_main]) {
+    id main_win = ((id (*)(id, SEL))objc_msgSend)(application, sel_main);
+    if (is_valid_game_window(main_win)) {
+      return main_win;
+    }
+  }
+
+  SEL sel_windows = sel_registerName("windows");
+  if (![application respondsToSelector:sel_windows]) {
+    return nil;
+  }
+  NSArray* windows = ((id (*)(id, SEL))objc_msgSend)(application, sel_windows);
+  id best = nil;
+  double best_score = -1.0;
+  SEL sel_visible = sel_registerName("isVisible");
+  SEL sel_frame = @selector(frame);
+  for (id win in windows) {
+    if (!is_valid_game_window(win) || ![win respondsToSelector:sel_frame]) {
+      continue;
+    }
+    CGRect frame = ((CGRect (*)(id, SEL))objc_msgSend)(win, sel_frame);
+    double area = (double)frame.size.width * (double)frame.size.height;
+    if (area <= 1.0) {
+      continue;
+    }
+    BOOL visible = [win respondsToSelector:sel_visible]
+        ? ((BOOL (*)(id, SEL))objc_msgSend)(win, sel_visible)
+        : YES;
+    double score = visible ? area + 1e9 : area;
+    if (score > best_score) {
+      best_score = score;
+      best = win;
+    }
+  }
+  return best;
 }
 
 bool PlatformUtils::IsWindowFocused() {
   if (!IsMac()) {
     return true;
   }
-  id application = [objc_getClass("NSApplication") valueForKey:@"sharedApplication"];
+  id application = SharedNSApplication();
   if (application == nil) {
     return true;
   }
   SEL sel_is_active = sel_registerName("isActive");
-  if (![application respondsToSelector:sel_is_active]) {
-    return true;
+  if ([application respondsToSelector:sel_is_active]) {
+    if (!((BOOL (*)(id, SEL))objc_msgSend)(application, sel_is_active)) {
+      return false;
+    }
   }
-  return ((BOOL (*)(id, SEL))objc_msgSend)(application, sel_is_active) != NO;
+  SEL sel_key_window = sel_registerName("keyWindow");
+  if ([application respondsToSelector:sel_key_window]) {
+    id key_win = ((id (*)(id, SEL))objc_msgSend)(application, sel_key_window);
+    if (key_win == nil) {
+      return false;
+    }
+    if (IsPreferencesNSWindow(key_win)) {
+      return false;
+    }
+    SEL sel_is_key = sel_registerName("isKeyWindow");
+    if ([key_win respondsToSelector:sel_is_key] &&
+        !((BOOL (*)(id, SEL))objc_msgSend)(key_win, sel_is_key)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 void PlatformUtils::AddWindowFocusMonitor(std::function<void(bool)> callback) {
@@ -159,30 +308,32 @@ void PlatformUtils::AddWindowFocusMonitor(std::function<void(bool)> callback) {
     return;
   }
 
-  __block id tracked_window = nil;
+  __block bool last_focused = IsWindowFocused();
+  auto notify_if_changed = ^{
+    bool now_focused = PlatformUtils::IsWindowFocused();
+    if (now_focused != last_focused) {
+      last_focused = now_focused;
+      callback(now_focused);
+    }
+  };
+
   NSNotificationCenter* center = [NSNotificationCenter defaultCenter];
-  [center addObserverForName:@"NSWindowDidBecomeKeyNotification"
-                      object:nil
-                       queue:NSOperationQueue.mainQueue
-                  usingBlock:^(NSNotification* note) {
-                    if (tracked_window == nil) {
-                      tracked_window = FindMainWindow();
-                    }
-                    if (note.object == tracked_window) {
-                      callback(true);
-                    }
-                  }];
-  [center addObserverForName:@"NSWindowDidResignKeyNotification"
-                      object:nil
-                       queue:NSOperationQueue.mainQueue
-                  usingBlock:^(NSNotification* note) {
-                    if (tracked_window == nil) {
-                      tracked_window = FindMainWindow();
-                    }
-                    if (note.object == tracked_window) {
-                      callback(false);
-                    }
-                  }];
+  NSArray<NSString*>* names = @[
+    @"NSWindowDidBecomeKeyNotification",
+    @"NSWindowDidResignKeyNotification",
+    @"NSApplicationDidBecomeActiveNotification",
+    @"NSApplicationDidResignActiveNotification",
+    UIApplicationDidBecomeActiveNotification,
+    UIApplicationWillResignActiveNotification,
+  ];
+  for (NSString* name in names) {
+    [center addObserverForName:name
+                        object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(__unused NSNotification* note) {
+                      notify_if_changed();
+                    }];
+  }
 }
 
 void* PlatformUtils::GetObjectiveCMethodPointer(const char* klass,

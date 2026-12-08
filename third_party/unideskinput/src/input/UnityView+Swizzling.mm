@@ -7,8 +7,173 @@
 #import <objc/runtime.h>
 
 #include "input/cursor.h"
+#include "input/input_manager.h"
+#include "input/source/mouse_position_provider.h"
+#include "utils/platform_utils.h"
 
 using namespace unideskinput;
+
+namespace unideskinput {
+namespace {
+
+char kTouchButtonsKey = 0;
+
+NSHashTable<UITouch*>* ActiveDirectTouches() {
+  static NSHashTable<UITouch*>* table = nil;
+  if (table == nil) {
+    table = [NSHashTable hashTableWithOptions:
+        (NSPointerFunctionsObjectPointerPersonality | NSPointerFunctionsWeakMemory)];
+  }
+  return table;
+}
+
+bool IsIndirectPointerTouch(UITouch* touch) {
+  if (touch == nil) {
+    return false;
+  }
+  return touch.type == UITouchTypeIndirectPointer;
+}
+
+NSUInteger PruneAndCountLiveDirectTouches(NSHashTable<UITouch*>* table) {
+  NSArray<UITouch*>* live = table.allObjects;
+  NSUInteger count = 0;
+  for (UITouch* touch in live) {
+    const UITouchPhase p = touch.phase;
+    if (p == UITouchPhaseEnded || p == UITouchPhaseCancelled) {
+      [table removeObject:touch];
+    } else {
+      count++;
+    }
+  }
+  return count;
+}
+
+}  // namespace
+
+void ResetDirectTouchTrackingForTest() {
+  [ActiveDirectTouches() removeAllObjects];
+  InputManager::GetInstance().SetDirectTouchActive(false);
+}
+
+void HandleUnityViewTouches(
+    UIView* view,
+    NSSet<UITouch*>* touches,
+    UIEvent* event,
+    UITouchPhase fallback_phase,
+    void (^forward_original)(NSSet<UITouch*>*)) {
+  if (view != nil) {
+    PlatformUtils::SetUnityView(view);
+  }
+  if (touches.count == 0) {
+    return;
+  }
+
+  auto& mgr = InputManager::GetInstance();
+  if (!mgr.IsInitialized()) {
+    if (forward_original != nil) {
+      forward_original(touches);
+    }
+    return;
+  }
+
+  NSMutableSet<UITouch*>* direct_touches = nil;
+  NSMutableSet<UITouch*>* pointer_touches = nil;
+
+  for (UITouch* touch in touches) {
+    if (IsIndirectPointerTouch(touch)) {
+      if (pointer_touches == nil) {
+        pointer_touches = [NSMutableSet setWithCapacity:touches.count];
+      }
+      [pointer_touches addObject:touch];
+    } else {
+      if (direct_touches == nil) {
+        direct_touches = [NSMutableSet setWithCapacity:touches.count];
+      }
+      [direct_touches addObject:touch];
+    }
+  }
+
+  // 1. 直接触控（触屏单指/多点触控、Apple Pencil、MaaTools 注入触控）：
+  //    原样透传给 Unity 原生触控管线，确保游戏切换至触屏 UI 时可正常多点触控与点击任意位置。
+  if (direct_touches.count > 0) {
+    NSHashTable<UITouch*>* active = ActiveDirectTouches();
+    const bool phase_ending =
+        (fallback_phase == UITouchPhaseEnded || fallback_phase == UITouchPhaseCancelled);
+    for (UITouch* touch in direct_touches) {
+      const UITouchPhase p = touch.phase;
+      if (phase_ending || p == UITouchPhaseEnded || p == UITouchPhaseCancelled) {
+        [active removeObject:touch];
+      } else {
+        [active addObject:touch];
+      }
+    }
+    const NSUInteger live_count = PruneAndCountLiveDirectTouches(active);
+    mgr.SetDirectTouchActive(live_count > 0);
+
+    // 单指直接触控且光标未锁定时，同步刷新游戏鼠标坐标（仅坐标、不发重复左键），
+    // 防止读取 Input.mousePosition 的脚本拿到旧鼠标位置。
+    if (!phase_ending && live_count == 1 &&
+        Cursor::GetLockState() != CursorLockMode::Locked) {
+      UITouch* sole_touch = direct_touches.anyObject;
+      if (sole_touch != nil) {
+        float ux = 0.0f;
+        float uy = 0.0f;
+        if (MousePositionProvider::ConvertViewPointToUnity(
+                view, [sole_touch locationInView:view], mgr.GetIl2CppRuntime(), &ux, &uy)) {
+          mgr.OnPointerPositionFromView(ux, uy, false);
+        }
+      }
+    }
+
+    if (forward_original != nil) {
+      forward_original(direct_touches);
+    }
+  }
+
+  // 2. 间接指针点击（鼠标 / 触控板在 Mac Catalyst 上生成的 UITouchTypeIndirectPointer）：
+  //    抑制 Unity 原生触屏响应（避免 PC 模式下双击或误切 UI），同时转为精确虚拟鼠标位置与按键，
+  //    覆盖 GCMouse 未上报的触控板点击与 UIKit 指针事件（对齐 EndPlayDesktop）。
+  if (pointer_touches.count > 0) {
+    for (UITouch* touch in pointer_touches) {
+      const bool ended =
+          (fallback_phase == UITouchPhaseEnded || fallback_phase == UITouchPhaseCancelled) ||
+          (touch.phase == UITouchPhaseEnded || touch.phase == UITouchPhaseCancelled);
+      const bool began =
+          !ended && ((fallback_phase == UITouchPhaseBegan) || (touch.phase == UITouchPhaseBegan));
+
+      if (Cursor::GetLockState() != CursorLockMode::Locked) {
+        float ux = 0.0f;
+        float uy = 0.0f;
+        if (MousePositionProvider::ConvertViewPointToUnity(
+                view, [touch locationInView:view], mgr.GetIl2CppRuntime(), &ux, &uy)) {
+          mgr.OnPointerPositionFromView(ux, uy, !began && !ended);
+        }
+      }
+
+      if (began) {
+        const NSUInteger buttons =
+            (event != nil && event.buttonMask != 0) ? event.buttonMask : UIEventButtonMaskPrimary;
+        objc_setAssociatedObject(
+            touch, &kTouchButtonsKey, @(buttons), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+      }
+      if (began || ended) {
+        NSNumber* stored = objc_getAssociatedObject(touch, &kTouchButtonsKey);
+        const NSUInteger buttons =
+            stored != nil ? stored.unsignedIntegerValue : UIEventButtonMaskPrimary;
+        for (int button = 0; button < 5; ++button) {
+          if ((buttons & (1u << button)) != 0) {
+            mgr.OnPointerButtonFromView(button, began);
+          }
+        }
+        if (ended) {
+          objc_setAssociatedObject(touch, &kTouchButtonsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+      }
+    }
+  }
+}
+
+}  // namespace unideskinput
 
 @implementation NSObject (UnityViewSwizzling)
 
@@ -17,6 +182,9 @@ using namespace unideskinput;
   // If current class doesn't exist selector, then get super
   Method originalMethod = class_getInstanceMethod(cls, origSelector);
   Method swizzledMethod = class_getInstanceMethod(cls, newSelector);
+  if (originalMethod == nullptr || swizzledMethod == nullptr) {
+    return;
+  }
 
   // Add selector if it doesn't exist, implement append with method
   if (class_addMethod(cls,
@@ -146,18 +314,33 @@ static bool isTextInputKeyboardVisible() {
 }
 
 - (void)UnideskInput_UnityView_touchesBegan:(NSSet*)touches withEvent:(UIEvent*)event {
+  HandleUnityViewTouches((UIView*)self, touches, event, UITouchPhaseBegan, ^(NSSet<UITouch*>* forward) {
+    [self UnideskInput_UnityView_touchesBegan:forward withEvent:event];
+  });
 }
 
 - (void)UnideskInput_UnityView_touchesEnded:(NSSet*)touches withEvent:(UIEvent*)event {
+  HandleUnityViewTouches((UIView*)self, touches, event, UITouchPhaseEnded, ^(NSSet<UITouch*>* forward) {
+    [self UnideskInput_UnityView_touchesEnded:forward withEvent:event];
+  });
 }
 
 - (void)UnideskInput_UnityView_touchesCancelled:(NSSet*)touches withEvent:(UIEvent*)event {
+  HandleUnityViewTouches((UIView*)self, touches, event, UITouchPhaseCancelled, ^(NSSet<UITouch*>* forward) {
+    [self UnideskInput_UnityView_touchesCancelled:forward withEvent:event];
+  });
 }
 
 - (void)UnideskInput_UnityView_touchesMoved:(NSSet*)touches withEvent:(UIEvent*)event {
+  HandleUnityViewTouches((UIView*)self, touches, event, UITouchPhaseMoved, ^(NSSet<UITouch*>* forward) {
+    [self UnideskInput_UnityView_touchesMoved:forward withEvent:event];
+  });
 }
 
 - (BOOL)UnideskInput_UnityView_prefersPointerLocked {
+  if (PlatformUtils::IsMac()) {
+    return [self UnideskInput_UnityView_prefersPointerLocked];
+  }
   return !Cursor::IsVisible();
 }
 
@@ -185,17 +368,27 @@ __attribute__((visibility("hidden")))
 }
 
 + (void)swizzle {
+  Class unity_view_cls = objc_getClass("UnityView");
+  if (unity_view_cls == Nil) {
+    return;
+  }
+
   // Disable legacy keyboard handler and the alert sound of unhandled keys.
-  [objc_getClass("UnityView") swizzleInstanceMethod:sel_getUid("keyCommands") withMethod:@selector(UnideskInput_UnityView_keyCommands)];
+  [unity_view_cls swizzleInstanceMethod:sel_getUid("keyCommands") withMethod:@selector(UnideskInput_UnityView_keyCommands)];
 
-  // Disable touch inputs
-  [objc_getClass("UnityView") swizzleInstanceMethod:@selector(touchesBegan:withEvent:) withMethod:@selector(UnideskInput_UnityView_touchesBegan:withEvent:)];
-  [objc_getClass("UnityView") swizzleInstanceMethod:@selector(touchesEnded:withEvent:) withMethod:@selector(UnideskInput_UnityView_touchesEnded:withEvent:)];
-  [objc_getClass("UnityView") swizzleInstanceMethod:@selector(touchesCancelled:withEvent:) withMethod:@selector(UnideskInput_UnityView_touchesCancelled:withEvent:)];
-  [objc_getClass("UnityView") swizzleInstanceMethod:@selector(touchesMoved:withEvent:) withMethod:@selector(UnideskInput_UnityView_touchesMoved:withEvent:)];
+  // Split touch inputs: pass direct/multi-touch through to Unity and convert indirect pointer touches to mouse input.
+  [unity_view_cls swizzleInstanceMethod:@selector(touchesBegan:withEvent:) withMethod:@selector(UnideskInput_UnityView_touchesBegan:withEvent:)];
+  [unity_view_cls swizzleInstanceMethod:@selector(touchesEnded:withEvent:) withMethod:@selector(UnideskInput_UnityView_touchesEnded:withEvent:)];
+  [unity_view_cls swizzleInstanceMethod:@selector(touchesCancelled:withEvent:) withMethod:@selector(UnideskInput_UnityView_touchesCancelled:withEvent:)];
+  [unity_view_cls swizzleInstanceMethod:@selector(touchesMoved:withEvent:) withMethod:@selector(UnideskInput_UnityView_touchesMoved:withEvent:)];
 
-  // Supports iOS pointer lock
-  [objc_getClass("UnityViewControllerBase") swizzleInstanceMethod:@selector(prefersPointerLocked) withMethod:@selector(UnideskInput_UnityView_prefersPointerLocked)];
+  // Supports iOS/iPadOS pointer lock only; on macOS/Mac Catalyst cursor lock is managed via CoreGraphics.
+  if (!PlatformUtils::IsMac()) {
+    Class vc_cls = objc_getClass("UnityViewControllerBase");
+    if (vc_cls != Nil) {
+      [vc_cls swizzleInstanceMethod:@selector(prefersPointerLocked) withMethod:@selector(UnideskInput_UnityView_prefersPointerLocked)];
+    }
+  }
 }
 
 @end

@@ -10,7 +10,8 @@ using Il2CppRuntime = il2cpp::core::Il2CppRuntime;
 
 enum class CursorLockMode {
   None = 0,
-  Locked = 1
+  Locked = 1,
+  Confined = 2,
 };
 
 class Cursor {
@@ -22,6 +23,7 @@ class Cursor {
   static void SetLockState(CursorLockMode mode);
   static void ForceShowCursor();
   static void CancelForceShowCursor();
+  static void SyncMacCursorLock();
 
  private:
   static void SetupInternalCallHooks();

@@ -22,6 +22,10 @@ class PlatformUtils {
   static std::string GetUnityLibraryPath();
   static void* GetObjectiveCMethodPointer(const char* klass, const char* selector);
   static UIView* GetUnityView();
+  static void SetUnityView(UIView* view);
+#if defined(__OBJC__)
+  static id FindGameNSWindow();
+#endif
   static bool IsUnityViewInUIWindow();
   static bool IsWindowFocused();
   static void AddWindowFocusMonitor(std::function<void(bool)> callback);

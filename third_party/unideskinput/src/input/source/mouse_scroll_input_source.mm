@@ -244,6 +244,9 @@ void MouseScrollInputSource::AttachPanGesture() {
                                               action:@selector(handleDiscreteScrollGesture:)];
   discrete_gesture.allowedScrollTypesMask = UIScrollTypeMaskDiscrete;
   discrete_gesture.allowedTouchTypes = @[];
+  discrete_gesture.cancelsTouchesInView = NO;
+  discrete_gesture.delaysTouchesBegan = NO;
+  discrete_gesture.delaysTouchesEnded = NO;
   [view addGestureRecognizer:discrete_gesture];
   state_->discrete_gesture = discrete_gesture;
 
@@ -253,6 +256,9 @@ void MouseScrollInputSource::AttachPanGesture() {
                                               action:@selector(handleContinuousScrollGesture:)];
   continuous_gesture.allowedScrollTypesMask = UIScrollTypeMaskContinuous;
   continuous_gesture.allowedTouchTypes = @[];
+  continuous_gesture.cancelsTouchesInView = NO;
+  continuous_gesture.delaysTouchesBegan = NO;
+  continuous_gesture.delaysTouchesEnded = NO;
   [view addGestureRecognizer:continuous_gesture];
   state_->continuous_gesture = continuous_gesture;
 }

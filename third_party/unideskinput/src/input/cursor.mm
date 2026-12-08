@@ -67,9 +67,10 @@ void HideSystemCursor() {
 }
 
 void WarpCursorIfOutsideWindow() {
-  NSObject* application = [objc_getClass("NSApplication") valueForKey:@"sharedApplication"];
-  NSArray* windows = (NSArray*)[application valueForKey:@"windows"];
-  NSObject* window = windows.firstObject;
+  id window = PlatformUtils::FindGameNSWindow();
+  if (window == nil) {
+    return;
+  }
   CGRect window_frame = ((CGRect (*)(id, SEL))objc_msgSend)(window, @selector(frame));
   CGRect window_bounds = CGRectMake(0, 0, window_frame.size.width, window_frame.size.height);
 
@@ -77,7 +78,10 @@ void WarpCursorIfOutsideWindow() {
 
   if (!CGRectContainsPoint(window_bounds, mouse_location)) {
     NSArray* screens = (NSArray*)[objc_getClass("NSScreen") valueForKey:@"screens"];
-    NSObject* screen = screens.firstObject;
+    id screen = screens.firstObject;
+    if (screen == nil) {
+      return;
+    }
     CGRect screen_frame = ((CGRect (*)(id, SEL))objc_msgSend)(screen, @selector(frame));
 
     CGPoint point = CGPointMake(window_frame.origin.x + window_frame.size.width / 2, screen_frame.size.height - (window_frame.origin.y + window_frame.size.height / 2));
@@ -89,19 +93,30 @@ UIViewController* GetUnityViewController() {
   return PlatformUtils::GetUnityView().window.rootViewController;
 }
 
-void ApplyCursorLockState(CursorLockMode lock_state) {
+bool applied_cursor_locked_ = false;
+bool applied_cursor_visible_ = true;
+
+void ApplyCursorLockState(CursorLockMode lock_state, bool allow_lock) {
   if (PlatformUtils::IsMac()) {
-    AssociateMouseAndMouseCursorPosition(lock_state == CursorLockMode::None);
-    if (lock_state == CursorLockMode::Locked) {
+    // 仅在前台游戏窗口活跃且游戏显式请求 Locked 时解除系统光标关联；
+    // Confined 与失焦状态绝不调用 CGAssociateMouseAndMouseCursorPosition(false)，
+    // 避免屏蔽 macOS 光标与多点触控移动。
+    const bool should_lock =
+        allow_lock && (lock_state == CursorLockMode::Locked) &&
+        PlatformUtils::IsWindowFocused();
+    if (should_lock == applied_cursor_locked_) {
+      return;
+    }
+    applied_cursor_locked_ = should_lock;
+    if (should_lock) {
       WarpCursorIfOutsideWindow();
     }
+    AssociateMouseAndMouseCursorPosition(!should_lock);
   } else {
     // iOS does not support this operation: the mode is only recorded, and the
     // cursor stays Locked as long as it is hidden.
   }
 }
-
-bool applied_cursor_visible_ = true;
 
 // macOS keeps a show/hide counter, so the system API is only called when the
 // visibility actually changes.
@@ -235,7 +250,8 @@ bool Cursor::IsVisible() {
 
 void Cursor::SetVisible(bool value) {
   is_visible_ = value;
-  if (force_show_cursor_) {
+  if (force_show_cursor_ || (PlatformUtils::IsMac() && !PlatformUtils::IsWindowFocused())) {
+    ApplyCursorVisibility(true);
     return;
   }
   ApplyCursorVisibility(value);
@@ -248,14 +264,15 @@ CursorLockMode Cursor::GetLockState() {
 void Cursor::SetLockState(CursorLockMode mode) {
   lock_state_ = mode;
   if (force_show_cursor_) {
+    ApplyCursorLockState(CursorLockMode::None, false);
     return;
   }
-  ApplyCursorLockState(lock_state_);
+  ApplyCursorLockState(lock_state_, true);
 }
 
 void Cursor::ForceShowCursor() {
   force_show_cursor_ = true;
-  ApplyCursorLockState(CursorLockMode::None);
+  ApplyCursorLockState(CursorLockMode::None, false);
   ApplyCursorVisibility(true);
 }
 
@@ -264,7 +281,20 @@ void Cursor::CancelForceShowCursor() {
     return;
   }
   force_show_cursor_ = false;
-  ApplyCursorLockState(lock_state_);
+  ApplyCursorLockState(lock_state_, true);
+  ApplyCursorVisibility(PlatformUtils::IsMac() && !PlatformUtils::IsWindowFocused() ? true : is_visible_);
+}
+
+void Cursor::SyncMacCursorLock() {
+  if (!PlatformUtils::IsMac()) {
+    return;
+  }
+  if (force_show_cursor_ || !PlatformUtils::IsWindowFocused()) {
+    ApplyCursorLockState(CursorLockMode::None, false);
+    ApplyCursorVisibility(true);
+    return;
+  }
+  ApplyCursorLockState(lock_state_, true);
   ApplyCursorVisibility(is_visible_);
 }
 

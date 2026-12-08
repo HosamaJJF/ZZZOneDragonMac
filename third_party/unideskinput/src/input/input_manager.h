@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <set>
 #include <vector>
@@ -30,6 +31,16 @@ class InputManager : public InputSourceListener {
   void SetMouseSource(MouseSource source);
   void SetKeyboardSource(KeyboardSource source);
 
+  // UIKit / 触控板 / 多点触控指针桥接接口（供 UnityView+Swizzling 与 Hover 回调调用）。
+  void OnPointerPositionFromView(float x, float y, bool emit_delta_if_no_host_monitor = false);
+  void OnPointerButtonFromView(int button, bool pressed);
+  void SetDirectTouchActive(bool active);
+  bool HasActiveDirectTouch() const;
+  void SetHostPointerEventMonitorActive(bool active);
+  bool IsHostPointerEventMonitorActive() const { return host_pointer_monitor_active_; }
+  void ReleaseAllPhysicalButtons();
+  void SetFocusedForTest(bool focused);
+
   // Automation injection API (runs even when the game window is unfocused).
   void SetAutomationActive(bool active);
   bool IsAutomationActive() const { return automation_active_; }
@@ -46,11 +57,13 @@ class InputManager : public InputSourceListener {
  private:
   InputManager() = default;
   ~InputManager() = default;
-  void OnKeyChanged(KeyCode keycode, bool pressed);
-  void OnMouseButtonChanged(int button, bool pressed);
-  void OnMousePositionChanged(float x, float y);
-  void OnMouseMoved(float delta_x, float delta_y);
-  void OnMouseScroll(float delta_x, float delta_y);
+  void OnKeyChanged(KeyCode keycode, bool pressed) override;
+  void OnMouseButtonChanged(int button, bool pressed) override;
+  void OnMousePositionChanged(float x, float y) override;
+  void OnMouseMoved(float delta_x, float delta_y) override;
+  void OnMouseScroll(float delta_x, float delta_y) override;
+  void ApplyPhysicalMouseButton(int button, bool pressed, bool allow_during_direct_touch);
+  void PushPhysicalMousePosition(float x, float y);
   void CheckResolutionChanged();
   void NotifyResolutionChanged();
   void OnWindowFocusChanged(bool focused);
@@ -65,6 +78,14 @@ class InputManager : public InputSourceListener {
   bool enable_mouse_input_ = true;
   bool is_focused_ = true;
   bool automation_active_ = false;
+  bool host_pointer_monitor_active_ = false;
+  bool direct_touch_active_ = false;
+  uint64_t direct_touch_release_ns_ = 0;
+  bool has_physical_mouse_pos_ = false;
+  float physical_mouse_x_ = 0.0f;
+  float physical_mouse_y_ = 0.0f;
+  uint16_t physical_mouse_buttons_mask_ = 0;
+  uint16_t injected_mouse_buttons_mask_ = 0;
   bool has_injected_mouse_pos_ = false;
   float injected_mouse_x_ = 0.0f;
   float injected_mouse_y_ = 0.0f;

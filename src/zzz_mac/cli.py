@@ -555,7 +555,15 @@ def _cmd_launch(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
         window.activateWindow()
 
         def _shutdown_window_threads() -> None:
-            for thread in window.findChildren(QThread):
+            launch_timer = getattr(window, "_launch_timer", None)
+            if launch_timer is not None:
+                with contextlib.suppress(Exception):
+                    launch_timer.stop()
+            threads = list(window.findChildren(QThread))
+            ver_runner = getattr(window, "_check_version_runner", None)
+            if isinstance(ver_runner, QThread) and ver_runner not in threads:
+                threads.append(ver_runner)
+            for thread in threads:
                 if hasattr(thread, "stop"):
                     with contextlib.suppress(Exception):
                         thread.stop()

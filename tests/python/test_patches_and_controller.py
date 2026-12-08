@@ -166,7 +166,10 @@ def test_runtime_patches_keep_upstream_clean_and_wire_playcover_controller(tmp_p
 
 
 @pytest.mark.skipif(not (_upstream_dir() / "src").is_dir(), reason="upstream/ 尚未拉取")
-def test_gui_patch_and_overlay_disabled_offscreen(tmp_path: Path) -> None:
+def test_gui_patch_and_overlay_disabled_offscreen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     cfg = MacBridgeConfig(
         bundle_id="com.miHoYo.Nap",
@@ -177,12 +180,17 @@ def test_gui_patch_and_overlay_disabled_offscreen(tmp_path: Path) -> None:
     apply_runtime_patches(cfg, include_gui=True)
 
     from one_dragon_qt.overlay.utils import win32_utils
+    from one_dragon_qt.widgets.notice_card import BannerImageLoader, DataFetcher
     from PySide6.QtCore import QThread
     from PySide6.QtWidgets import QApplication
     from zzz_od.context.zzz_context import ZContext
     from zzz_od.gui.app import AppWindow, _init_error
     from zzz_od.gui.view.one_dragon.zzz_one_dragon_run_interface import ZOneDragonRunInterface
     from zzz_od.gui.view.setting.setting_game_interface import SettingGameInterface
+
+    # 离屏单测禁止公告卡片发起真实公网下载线程，避免 QThread 析构竞态
+    monkeypatch.setattr(DataFetcher, "start", lambda _self, *_args, **_kwargs: None)
+    monkeypatch.setattr(BannerImageLoader, "start", lambda _self, *_args, **_kwargs: None)
 
     assert _init_error is None
     assert win32_utils.is_windows_build_supported(19041) is False
@@ -191,6 +199,9 @@ def test_gui_patch_and_overlay_disabled_offscreen(tmp_path: Path) -> None:
     ctx = ZContext()
     ctx.init_controller()
     win = AppWindow(ctx)
+    # 立即停止无 parent 的 2s 延迟启动定时器，防止后续测试处理事件时触发 WelcomeDialog 崩溃
+    if hasattr(win, "_launch_timer"):
+        win._launch_timer.stop()
     sgi = SettingGameInterface(ctx)
     content = sgi.get_content_widget()
     assert content is not None
@@ -198,6 +209,15 @@ def test_gui_patch_and_overlay_disabled_offscreen(tmp_path: Path) -> None:
     assert od_run.get_widget_at_top() is not None
     assert "绝区零" in win.windowTitle() or "Zenless Zone Zero" in win.windowTitle()
     win.close()
+    extra_threads = [
+        t
+        for t in (getattr(win, "_check_version_runner", None),)
+        if isinstance(t, QThread)
+    ]
+    for thread in extra_threads:
+        thread.requestInterruption()
+        thread.quit()
+        thread.wait(5000)
     for widget in (win, sgi, od_run):
         for thread in widget.findChildren(QThread):
             if hasattr(thread, "stop"):

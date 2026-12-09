@@ -725,6 +725,7 @@ _UPSTREAM_CONTRACTS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("one_dragon_qt.overlay.utils.win32_utils", "is_key_pressed", ()),
     ("one_dragon_qt.overlay.utils.win32_utils", "is_ctrl_pressed", ()),
     ("one_dragon_qt.view.one_dragon.one_dragon_run_interface", "OneDragonRunInterface.get_widget_at_top", ()),
+    ("one_dragon_qt.view.one_dragon.one_dragon_run_interface", "OneDragonRunInterface.on_interface_shown", ()),
     ("one_dragon_qt.view.resource_management_interface", "ResourceManagementInterface.get_content_widget", ()),
     ("one_dragon_qt.view.setting.setting_custom_interface", "SettingCustomInterface._on_banner_select_clicked", ()),
     ("zzz_od.gui.view.setting.setting_game_interface", "SettingGameInterface.get_content_widget", ()),

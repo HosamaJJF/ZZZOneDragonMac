@@ -20,7 +20,7 @@ from zzz_mac.game_lifecycle import (
     is_bridge_plugin_installed,
     launch_playcover_game,
 )
-from zzz_mac.paths import get_logs_dir, get_self_launch_command
+from zzz_mac.paths import get_self_launch_command
 from zzz_mac.upstream import ENV_SKIP_AUTO_UPDATE, ensure_upstream_git_exclude
 from zzz_mac.win32_shims import install_win32_shims
 
@@ -581,9 +581,6 @@ def _patch_gui_interfaces(mac_config: MacBridgeConfig) -> None:
     from one_dragon_qt.view.one_dragon.one_dragon_run_interface import OneDragonRunInterface
     from one_dragon_qt.view.resource_management_interface import ResourceManagementInterface
     from one_dragon_qt.view.setting.setting_custom_interface import SettingCustomInterface
-    from one_dragon_qt.widgets.setting_card.expand_setting_card_group import (
-        ExpandSettingCardGroup,
-    )
     from one_dragon_qt.widgets.setting_card.multi_push_setting_card import MultiPushSettingCard
     from one_dragon_qt.widgets.setting_card.switch_setting_card import SwitchSettingCard
     from one_dragon_qt.widgets.setting_card.text_setting_card import TextSettingCard
@@ -592,14 +589,7 @@ def _patch_gui_interfaces(mac_config: MacBridgeConfig) -> None:
     from qfluentwidgets import FluentIcon, InfoBar, PushButton, SettingCardGroup
     from zzz_od.gui.view.setting.setting_game_interface import SettingGameInterface
 
-    from zzz_mac.scheduler import (
-        ScheduleSpec,
-        format_schedule_summary,
-        get_launch_agent_status,
-        install_launch_agent,
-        kickstart_launch_agent,
-        remove_launch_agent,
-    )
+    from zzz_mac.schedule_ui import create_schedule_setting_card
 
     class _MacActionWorker(QThread):
         finished_result = Signal(bool, str)
@@ -797,160 +787,29 @@ def _patch_gui_interfaces(mac_config: MacBridgeConfig) -> None:
 
         def mac_get_widget_at_top(self):
             top = orig_get_top(self)
-            status = get_launch_agent_status(query_launchctl=False)
-            initial_spec = status.spec or ScheduleSpec(times=["05:00"], close_game=True)
-
-            schedule_group = ExpandSettingCardGroup(
-                icon=FluentIcon.CALENDAR,
-                title="定时每日运行（macOS）",
-                content=(
-                    f"已启用：{format_schedule_summary(initial_spec)}"
-                    if status.installed
-                    else "未启用（通过 macOS launchd 在后台无头定时启动一条龙）"
-                ),
-                content_wrap=True,
-            )
-
-            enable_switch = SwitchSettingCard(
-                icon=FluentIcon.CALENDAR,
-                title="启用定时每日运行",
-            )
-            enable_switch.setValue(status.installed, emit_signal=False)
-            schedule_group.addHeaderWidget(enable_switch.btn)
-
-            time_card = TextSettingCard(
-                icon=FluentIcon.HISTORY,
-                title="每日执行时间",
-                content="24 小时制 HH:MM，支持逗号分隔多个时间（如 05:00,20:00）",
-                input_placeholder="05:00",
-            )
-            time_card.setValue(",".join(initial_spec.times))
-            schedule_group.addSettingCard(time_card)
-
-            instance_card = TextSettingCard(
-                icon=FluentIcon.PEOPLE,
-                title="指定运行实例",
-                content="留空按当前一条龙设置运行；指定多实例请用逗号分隔（如 1,2）",
-                input_placeholder="留空默认",
-            )
-            instance_card.setValue(initial_spec.instance)
-            schedule_group.addSettingCard(instance_card)
-
-            close_game_card = SwitchSettingCard(
-                icon=FluentIcon.CLOSE,
-                title="定时结束后关闭游戏",
-                content="日常任务结束后自动关闭 PlayCover 中的绝区零",
-            )
-            close_game_card.setValue(initial_spec.close_game, emit_signal=False)
-            schedule_group.addSettingCard(close_game_card)
-
-            sleep_card = SwitchSettingCard(
-                icon=FluentIcon.POWER_BUTTON,
-                title="定时结束后系统睡眠",
-                content="日常任务结束（并关闭游戏）后让 Mac 进入睡眠",
-            )
-            sleep_card.setValue(initial_spec.sleep, emit_signal=False)
-            schedule_group.addSettingCard(sleep_card)
-
-            def _collect_spec() -> ScheduleSpec:
-                return ScheduleSpec(
-                    times=[time_card.line_edit.text().strip() or "05:00"],
-                    instance=instance_card.line_edit.text().strip(),
-                    close_game=bool(close_game_card.btn.isChecked()),
-                    sleep=bool(sleep_card.btn.isChecked()),
-                ).normalized()
-
-            def _refresh_subtitle(enabled: bool, spec: ScheduleSpec | None) -> None:
-                if enabled and spec is not None:
-                    schedule_group.card.setContent(f"已启用：{format_schedule_summary(spec)}")
-                else:
-                    schedule_group.card.setContent("未启用（通过 macOS launchd 在后台无头定时启动一条龙）")
-
-            def _apply_schedule(*, show_toast: bool = True) -> bool:
-                try:
-                    spec = _collect_spec()
-                    install_launch_agent(spec)
-                    enable_switch.setValue(True, emit_signal=False)
-                    _refresh_subtitle(True, spec)
-                    if show_toast:
-                        InfoBar.success(
-                            title="定时任务已更新",
-                            content=format_schedule_summary(spec),
-                            parent=self,
-                            duration=3500,
-                        )
-                    return True
-                except Exception as exc:
-                    InfoBar.error(
-                        title="设置定时任务失败",
-                        content=str(exc),
-                        parent=self,
-                        duration=5000,
-                    )
-                    return False
-
-            def _on_enable_changed(checked: bool) -> None:
-                if checked:
-                    if not _apply_schedule(show_toast=True):
-                        enable_switch.setValue(False, emit_signal=False)
-                else:
-                    try:
-                        remove_launch_agent()
-                        _refresh_subtitle(False, None)
-                        InfoBar.info(
-                            title="已停用定时任务",
-                            content="已从 macOS launchd 移除定时调度",
-                            parent=self,
-                            duration=3000,
-                        )
-                    except Exception as exc:
-                        InfoBar.error(title="停用失败", content=str(exc), parent=self, duration=5000)
-
-            enable_switch.value_changed.connect(_on_enable_changed)
-
-            save_btn = PushButton(text="保存并应用", icon=FluentIcon.SAVE, parent=self)
-            run_now_btn = PushButton(text="立即试跑", icon=FluentIcon.PLAY, parent=self)
-            open_log_btn = PushButton(text="打开日志目录", icon=FluentIcon.FOLDER, parent=self)
-
-            def _on_save_clicked() -> None:
-                _apply_schedule(show_toast=True)
-
-            def _on_run_now_clicked() -> None:
-                if not enable_switch.btn.isChecked() and not _apply_schedule(show_toast=False):
-                    return
-                try:
-                    kickstart_launch_agent()
-                    InfoBar.success(
-                        title="已触发后台试跑",
-                        content=f"日志位置：{get_logs_dir()}",
-                        parent=self,
-                        duration=4000,
-                    )
-                except Exception as exc:
-                    InfoBar.error(title="触发失败", content=str(exc), parent=self, duration=5000)
-
-            def _on_open_log_clicked() -> None:
-                log_dir = get_logs_dir()
-                log_dir.mkdir(parents=True, exist_ok=True)
-                subprocess.Popen(["open", str(log_dir)])
-
-            save_btn.clicked.connect(_on_save_clicked)
-            run_now_btn.clicked.connect(_on_run_now_clicked)
-            open_log_btn.clicked.connect(_on_open_log_clicked)
-
-            op_card = MultiPushSettingCard(
-                icon=FluentIcon.SETTING,
-                title="定时任务操作",
-                content="定时任务在锁屏睡眠时会在唤醒后自动补跑；如需定时自动唤醒可配合 pmset repeat wakeorpoweron",
-                btn_list=[save_btn, run_now_btn, open_log_btn],
-            )
-            schedule_group.addSettingCard(op_card)
-
-            top.add_widget(schedule_group)
+            schedule_card = create_schedule_setting_card(self)
+            self._mac_schedule_card = schedule_card
+            run_group = top.findChild(SettingCardGroup)
+            if run_group is not None:
+                run_group.addSettingCard(schedule_card)
+            else:
+                top.add_widget(schedule_card)
             return top
 
         mac_get_widget_at_top.__zzz_mac_patched__ = True  # type: ignore[attr-defined]
         OneDragonRunInterface.get_widget_at_top = mac_get_widget_at_top
+
+    if not getattr(OneDragonRunInterface.on_interface_shown, "__zzz_mac_patched__", False):
+        orig_od_shown = OneDragonRunInterface.on_interface_shown
+
+        def mac_od_on_interface_shown(self):
+            orig_od_shown(self)
+            card = getattr(self, "_mac_schedule_card", None)
+            if card is not None and hasattr(card, "refresh_from_system"):
+                card.refresh_from_system()
+
+        mac_od_on_interface_shown.__zzz_mac_patched__ = True  # type: ignore[attr-defined]
+        OneDragonRunInterface.on_interface_shown = mac_od_on_interface_shown
 
     if not getattr(ResourceManagementInterface.get_content_widget, "__zzz_mac_patched__", False):
         orig_rm_get_content = ResourceManagementInterface.get_content_widget

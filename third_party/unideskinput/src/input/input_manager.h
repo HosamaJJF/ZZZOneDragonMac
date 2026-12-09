@@ -16,6 +16,7 @@
 namespace unideskinput {
 
 using Il2CppRuntime = il2cpp::core::Il2CppRuntime;
+class InputSystemInputHandler;
 
 class InputManager : public InputSourceListener {
  public:
@@ -45,6 +46,8 @@ class InputManager : public InputSourceListener {
   void SetAutomationActive(bool active);
   bool IsAutomationActive() const { return automation_active_; }
   bool IsInitialized() const { return il2cpp_ != nullptr; }
+  bool IsInputSystemReady() const;
+  bool EnsureInputSystemReady();
   bool IsFocused() const { return is_focused_; }
   Il2CppRuntime* GetIl2CppRuntime() const { return il2cpp_; }
   void InjectKey(KeyCode keycode, bool pressed);
@@ -74,6 +77,8 @@ class InputManager : public InputSourceListener {
   MouseInputSource* mouse_input_source_ = nullptr;
   KeyboardInputSource* keyboard_input_source_ = nullptr;
   std::vector<std::unique_ptr<InputHandler>> input_handlers_;
+  // Owned by input_handlers_; non-null when InputSystem input is enabled.
+  InputSystemInputHandler* input_system_handler_ = nullptr;
   bool enable_keyboard_input_ = true;
   bool enable_mouse_input_ = true;
   bool is_focused_ = true;

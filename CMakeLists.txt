@@ -309,6 +309,39 @@ if(BUILD_TESTING)
     add_test(NAME touch_and_pointer COMMAND touch_and_pointer_test)
     set_tests_properties(touch_and_pointer PROPERTIES TIMEOUT 15)
 
+    add_executable(input_system_retry_test
+        tests/cpp/input_system_retry_test.mm
+        "${UNIDESK_DIR}/src/input/UnityView+Swizzling.mm"
+        "${UNIDESK_DIR}/src/input/cursor.mm"
+        "${UNIDESK_DIR}/src/input/input_manager.cpp"
+        "${UNIDESK_DIR}/src/input/handler/input_system_input_handler.cpp"
+        "${UNIDESK_DIR}/src/input/handler/legacy_input_handler.cpp"
+        "${UNIDESK_DIR}/src/input/source/input_source.cpp"
+        "${UNIDESK_DIR}/src/input/source/keyboard_input_source.mm"
+        "${UNIDESK_DIR}/src/input/source/mouse_input_source.mm"
+        "${UNIDESK_DIR}/src/input/source/mouse_position_provider.mm"
+        "${UNIDESK_DIR}/src/input/source/mouse_scroll_input_source.mm"
+        "${UNIDESK_DIR}/src/settings/plugin_settings.mm"
+        "${UNIDESK_DIR}/src/utils/assemble_utils.cpp"
+        "${UNIDESK_DIR}/src/utils/log.mm"
+        "${UNIDESK_DIR}/src/utils/memory_utils.cpp"
+        "${UNIDESK_DIR}/src/utils/platform_utils.mm"
+        "${UNIDESK_DIR}/src/utils/task_utils.cpp"
+        "${UNIDESK_DIR}/src/utils/unity_utils.cpp"
+    )
+    target_include_directories(input_system_retry_test PRIVATE
+        "${UNIDESK_DIR}/include"
+        "${UNIDESK_DIR}/src"
+    )
+    configure_catalyst(input_system_retry_test)
+    target_compile_options(input_system_retry_test PRIVATE
+        -Wno-unused-parameter
+        -Wno-sign-compare
+        -UNDEBUG
+    )
+    add_test(NAME input_system_retry COMMAND input_system_retry_test)
+    set_tests_properties(input_system_retry PROPERTIES TIMEOUT 15)
+
     add_executable(audio_tap_test
         tests/cpp/audio_tap_test.mm
         plugin/audio/AudioTap.mm

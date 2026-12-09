@@ -38,9 +38,11 @@ void InputManager::Initialize(Il2CppRuntime* il2cpp,
 
   Cursor::Initialize(il2cpp);
 
+  input_system_handler_ = nullptr;
   if (configuration.enable_input_system_input) {
-    input_handlers_.push_back(
-        std::make_unique<InputSystemInputHandler>(il2cpp));
+    auto handler = std::make_unique<InputSystemInputHandler>(il2cpp);
+    input_system_handler_ = handler.get();
+    input_handlers_.push_back(std::move(handler));
   }
 
   if (configuration.enable_legacy_input) {
@@ -89,6 +91,20 @@ void InputManager::AddInputHandler(std::unique_ptr<InputHandler> handler) {
   if (handler != nullptr) {
     input_handlers_.push_back(std::move(handler));
   }
+}
+
+bool InputManager::IsInputSystemReady() const {
+  if (input_system_handler_ == nullptr) {
+    return true;
+  }
+  return input_system_handler_->AreDevicesReady();
+}
+
+bool InputManager::EnsureInputSystemReady() {
+  if (input_system_handler_ == nullptr) {
+    return true;
+  }
+  return input_system_handler_->EnsureDevices();
 }
 
 void InputManager::Tick() {

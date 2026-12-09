@@ -3,8 +3,10 @@
 #include "KeyMapping.h"
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 
+#import <dispatch/dispatch.h>
 #import <os/log.h>
 
 #if defined(ZZZ_ENABLE_UNIDESK) && ZZZ_ENABLE_UNIDESK
@@ -27,10 +29,11 @@ enum class InitState : int
     NotStarted = 0,
     ConnectingIl2Cpp = 1,
     WaitingIl2CppReady = 2,
-    Ready = 3,
-    FailedNullRuntime = 4,
-    FailedConnect = 5,
-    DisabledHostTest = 6,
+    WaitingInputSystem = 3,
+    Ready = 4,
+    FailedNullRuntime = 5,
+    FailedConnect = 6,
+    DisabledHostTest = 7,
 };
 
 std::atomic<int> g_init_state { static_cast<int>(InitState::NotStarted) };
@@ -41,6 +44,7 @@ const char* InitStateName(int raw)
     case InitState::NotStarted: return "not_started";
     case InitState::ConnectingIl2Cpp: return "connecting_il2cpp";
     case InitState::WaitingIl2CppReady: return "waiting_il2cpp_ready";
+    case InitState::WaitingInputSystem: return "waiting_input_system";
     case InitState::Ready: return "ready";
     case InitState::FailedNullRuntime: return "il2cpp_runtime_null";
     case InitState::FailedConnect: return "il2cpp_connect_failed";
@@ -52,6 +56,29 @@ const char* InitStateName(int raw)
 #if defined(ZZZ_ENABLE_UNIDESK) && ZZZ_ENABLE_UNIDESK
 std::atomic<bool> g_ready { false };
 std::atomic<bool> g_failed { false };
+dispatch_source_t g_input_system_retry_timer = nil;
+
+void StopInputSystemRetryTimer()
+{
+    if (g_input_system_retry_timer != nil) {
+        dispatch_source_cancel(g_input_system_retry_timer);
+        g_input_system_retry_timer = nil;
+    }
+}
+
+bool TryFinalizeReadyState()
+{
+    auto& mgr = unideskinput::InputManager::GetInstance();
+    if (!mgr.IsInputSystemReady()) {
+        return false;
+    }
+    StopInputSystemRetryTimer();
+    if (!g_ready.exchange(true)) {
+        g_init_state.store(static_cast<int>(InitState::Ready));
+        os_log_info(OS_LOG_DEFAULT, "[ZZZPlayCoverBridge] Unidesk ZZZ PC mode ready");
+    }
+    return true;
+}
 
 bool ResolveRenderSize(int* width_out, int* height_out)
 {
@@ -131,10 +158,39 @@ void DesktopInput::start()
             game->Initialize();
             unideskinput::PlatformUtils::StartTick([]() {
                 unideskinput::InputManager::GetInstance().Tick();
+                if (!g_ready.load()) {
+                    (void)TryFinalizeReadyState();
+                }
             });
-            g_ready.store(true);
-            g_init_state.store(static_cast<int>(InitState::Ready));
-            os_log_info(OS_LOG_DEFAULT, "[ZZZPlayCoverBridge] Unidesk ZZZ PC mode ready");
+
+            if (TryFinalizeReadyState()) {
+                return;
+            }
+
+            // 冷启动时 IL2CPP VM 可能早于 Unity InputSystem.s_Manager 完成初始化，
+            // 在主队列持续重试直到虚拟 Mouse/Keyboard 成功挂载（兼顾息屏时 CADisplayLink 暂停场景）。
+            g_init_state.store(static_cast<int>(InitState::WaitingInputSystem));
+            os_log_info(OS_LOG_DEFAULT,
+                        "[ZZZPlayCoverBridge] Unity InputSystem manager not ready yet; retrying device attachment");
+
+            StopInputSystemRetryTimer();
+            g_input_system_retry_timer =
+                dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+            dispatch_source_set_timer(
+                g_input_system_retry_timer,
+                dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(0.25 * NSEC_PER_SEC)),
+                static_cast<uint64_t>(0.25 * NSEC_PER_SEC),
+                static_cast<uint64_t>(0.05 * NSEC_PER_SEC));
+            dispatch_source_set_event_handler(g_input_system_retry_timer, ^{
+                if (g_ready.load()) {
+                    StopInputSystemRetryTimer();
+                    return;
+                }
+                if (unideskinput::InputManager::GetInstance().EnsureInputSystemReady()) {
+                    (void)TryFinalizeReadyState();
+                }
+            });
+            dispatch_resume(g_input_system_retry_timer);
         });
     });
 #else
@@ -308,6 +364,7 @@ NSDictionary* DesktopInput::statusDictionary() const
         @"ready": @(ready),
         @"failed": @(g_failed.load()),
         @"state": [NSString stringWithUTF8String:state_name] ?: @"",
+        @"input_system_ready": @(mgr.IsInitialized() ? mgr.IsInputSystemReady() : false),
         @"render_width": @(rw),
         @"render_height": @(rh),
         @"focused": @(ready ? mgr.IsFocused() : false),
@@ -324,6 +381,7 @@ NSDictionary* DesktopInput::statusDictionary() const
         @"ready": @NO,
         @"failed": @NO,
         @"state": [NSString stringWithUTF8String:state_name] ?: @"",
+        @"input_system_ready": @NO,
         @"render_width": @0,
         @"render_height": @0,
         @"focused": @NO,

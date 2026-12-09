@@ -18,6 +18,15 @@ class InputSystemInputHandler : public InputHandler {
   void SetMouseMoveDelta(float x, float y) override;
   void SetMouseScrollDelta(float x, float y) override;
   void FlushMousePosition() override;
+  void Tick() override;
+
+  // 若初始化抢跑于 Unity InputSystem.s_Manager 创建之前，支持幂等补建 Mouse/Keyboard 设备。
+  bool EnsureDevices();
+  bool AreDevicesReady() const { return mouse_ != nullptr && keyboard_ != nullptr; }
+  bool HasMouseDevice() const { return mouse_ != nullptr; }
+  bool HasKeyboardDevice() const { return keyboard_ != nullptr; }
+
+  static constexpr int kRetryIntervalTicks = 12;
 
  private:
   void QueueKeyboardEvent();
@@ -29,6 +38,8 @@ class InputSystemInputHandler : public InputHandler {
   UnityEngine::MouseState mouse_state_{};
   UnityEngine::KeyboardState keyboard_state_{};
   bool mouse_position_inited_ = false;
+  bool devices_ready_logged_ = false;
+  int retry_tick_count_ = 0;
 };
 
 }  // namespace unideskinput

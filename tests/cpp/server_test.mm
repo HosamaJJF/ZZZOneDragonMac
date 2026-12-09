@@ -93,6 +93,7 @@ int main()
                 NSDictionary* status_before_pad = RoundTrip(fds[0], @{ @"op": @"status" });
                 assert([status_before_pad[@"ok"] isEqual:@YES]);
                 assert([status_before_pad[@"gamepad"][@"attached"] isEqual:@NO]);
+                assert(status_before_pad[@"desktop"][@"input_system_ready"] != nil);
 
                 // 显式发送手柄按键时再按需挂载虚拟手柄。
                 assert([RoundTrip(fds[0], @{ @"op": @"gamepad_key", @"key": @"xbox_a", @"down": @YES })[@"ok"] isEqual:@YES]);

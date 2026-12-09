@@ -182,8 +182,61 @@ static int TranslateUnityKeyCodeToInputSystemKey(KeyCode keyCode) {
 
 InputSystemInputHandler::InputSystemInputHandler(Il2CppRuntime* il2cpp)
     : il2cpp_(il2cpp) {
-  mouse_ = il2cpp_->UnityEngine_InputSystem_AddDevice("Mouse");
-  keyboard_ = il2cpp_->UnityEngine_InputSystem_AddDevice("Keyboard");
+  EnsureDevices();
+}
+
+bool InputSystemInputHandler::EnsureDevices() {
+  retry_tick_count_ = 0;
+  if (il2cpp_ == nullptr) {
+    return false;
+  }
+
+  bool newly_added_mouse = false;
+  bool newly_added_keyboard = false;
+
+  if (mouse_ == nullptr) {
+    mouse_ = il2cpp_->UnityEngine_InputSystem_AddDevice("Mouse");
+    newly_added_mouse = (mouse_ != nullptr);
+    if (mouse_ == nullptr) {
+      // InputSystem.s_Manager 尚未初始化时避免再多触发一次 Keyboard 报错日志。
+      return false;
+    }
+  }
+
+  if (keyboard_ == nullptr) {
+    keyboard_ = il2cpp_->UnityEngine_InputSystem_AddDevice("Keyboard");
+    newly_added_keyboard = (keyboard_ != nullptr);
+  }
+
+  if (AreDevicesReady() && !devices_ready_logged_) {
+    devices_ready_logged_ = true;
+    LogInfo("InputSystemInputHandler: Mouse and Keyboard devices attached");
+  }
+
+  if (newly_added_mouse &&
+      (mouse_position_inited_ || mouse_state_.buttons != 0)) {
+    QueueMouseEvent();
+  }
+  if (newly_added_keyboard) {
+    for (uint8_t byte : keyboard_state_.keys) {
+      if (byte != 0) {
+        QueueKeyboardEvent();
+        break;
+      }
+    }
+  }
+
+  return AreDevicesReady();
+}
+
+void InputSystemInputHandler::Tick() {
+  if (AreDevicesReady()) {
+    return;
+  }
+  ++retry_tick_count_;
+  if (retry_tick_count_ >= kRetryIntervalTicks) {
+    EnsureDevices();
+  }
 }
 
 void InputSystemInputHandler::SetKey(KeyCode keycode, bool pressed) {
@@ -214,12 +267,18 @@ void InputSystemInputHandler::SetMousePosition(float x, float y) {
 }
 
 void InputSystemInputHandler::SetMouseMoveDelta(float x, float y) {
+  if (mouse_ == nullptr) {
+    return;
+  }
   mouse_state_.delta[0] += x;
   mouse_state_.delta[1] += y;
   QueueMouseEvent();
 }
 
 void InputSystemInputHandler::SetMouseScrollDelta(float x, float y) {
+  if (mouse_ == nullptr) {
+    return;
+  }
   mouse_state_.scroll[0] += x;
   mouse_state_.scroll[1] += y;
   QueueMouseEvent();

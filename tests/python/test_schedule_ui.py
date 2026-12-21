@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from zzz_mac.config import MacBridgeConfig, get_project_root
+from zzz_mac.headless_monitor import ActiveHeadlessRun, StopHeadlessResult
 from zzz_mac.paths import APP_NAME
 from zzz_mac.schedule_ui import (
     MAX_SCHEDULE_TIMES,
@@ -102,11 +103,16 @@ class _FakeScheduleStore:
     remove_calls: int = 0
     kickstart_calls: int = 0
     opened_dirs: list[Path] | None = None
+    active_running: bool = False
+    active_pid: int = 43210
+    stop_calls: int = 0
+    watch_calls: list[dict[str, object]] | None = None
 
     def make_backend(self, tmp_path: Path) -> ScheduleBackend:
         plist_path = tmp_path / "com.zzzonemac.onedragon.plist"
         logs_path = tmp_path / "logs"
         self.opened_dirs = []
+        self.watch_calls = []
 
         def _get_status(*, query_launchctl: bool = True, **_kwargs) -> ScheduleStatus:
             return ScheduleStatus(
@@ -144,6 +150,33 @@ class _FakeScheduleStore:
             assert self.opened_dirs is not None
             self.opened_dirs.append(path)
 
+        def _inspect_active(**_kwargs) -> ActiveHeadlessRun:
+            return ActiveHeadlessRun(
+                running=self.active_running,
+                pid=self.active_pid if self.active_running else None,
+                status="running" if self.active_running else "idle",
+                started_at="2026-12-21T17:30:00" if self.active_running else "",
+                updated_at="",
+                log_path=logs_path / "onedragon.latest.log",
+            )
+
+        def _stop_active(**_kwargs) -> StopHeadlessResult:
+            self.stop_calls += 1
+            was = self.active_running
+            self.active_running = False
+            return StopHeadlessResult(
+                was_running=was,
+                stopped=was,
+                pid=self.active_pid if was else None,
+                signal_sent="SIGTERM" if was else "",
+                message="已停止后台一条龙任务" if was else "无运行中的任务",
+            )
+
+        def _open_terminal_log(**kwargs) -> Path:
+            assert self.watch_calls is not None
+            self.watch_calls.append(dict(kwargs))
+            return logs_path / "watch_onedragon.command"
+
         return ScheduleBackend(
             get_status=_get_status,
             install=_install,
@@ -151,6 +184,9 @@ class _FakeScheduleStore:
             kickstart=_kickstart,
             logs_dir=lambda: logs_path,
             open_dir=_open_dir,
+            inspect_active=_inspect_active,
+            stop_active=_stop_active,
+            open_terminal_log=_open_terminal_log,
         )
 
 
@@ -281,8 +317,10 @@ def test_schedule_card_and_dialog_full_workflow_offscreen(tmp_path: Path) -> Non
     assert dlg.validate() is False
     assert store.install_calls == prev_installs
 
-    # 合法实例 + 睡眠勾选 -> 保存成功并保留原 CLI address
+    # 合法实例 + 睡眠勾选 + 终端弹窗切换 -> 保存成功并保留原 CLI address
     dlg.instance_edit.setText("2， 1")
+    assert dlg.show_terminal_cb.isChecked() is True
+    dlg.show_terminal_cb.setChecked(False)
     dlg.close_game_cb.setChecked(True)
     dlg.sleep_cb.setChecked(True)
     assert dlg.validate() is True
@@ -292,7 +330,26 @@ def test_schedule_card_and_dialog_full_workflow_offscreen(tmp_path: Path) -> Non
     assert store.spec.instance == "2,1"
     assert store.spec.close_game is True
     assert store.spec.sleep is True
+    assert store.spec.show_terminal is False
     assert store.spec.address == "127.0.0.1:1719"
+
+    # 重新勾选默认终端日志，并模拟后台正在运行以验证“打开实时日志”与“停止当前任务”按钮
+    dlg.show_terminal_cb.setChecked(True)
+    store.active_running = True
+    assert dlg.validate() is True
+    assert store.spec.show_terminal is True
+    assert dlg.stop_run_btn.isEnabled() is True
+    assert f"PID {store.active_pid}" in dlg.status_label.text()
+
+    dlg.watch_log_btn.click()
+    app.processEvents()
+    assert store.watch_calls and store.watch_calls[-1]["target_pid"] == store.active_pid
+    assert store.watch_calls[-1]["background"] is False
+
+    dlg.stop_run_btn.click()
+    app.processEvents()
+    assert store.stop_calls == 1
+    assert dlg.stop_run_btn.isEnabled() is False
 
     # 立即试跑 + 打开日志目录 + 停用任务
     dlg.run_now_btn.click()

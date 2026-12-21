@@ -22,6 +22,12 @@ from zzz_mac.game_lifecycle import (
     wait_game_ready,
 )
 from zzz_mac.headless import HeadlessRunOptions, run_onedragon_headless
+from zzz_mac.headless_monitor import (
+    get_latest_log_path,
+    inspect_active_headless_run,
+    launch_terminal_log_viewer,
+    stop_active_headless_run,
+)
 from zzz_mac.maatools import MaaToolsClient
 from zzz_mac.patches import apply_runtime_patches
 from zzz_mac.paths import describe_runtime_layout, is_plugin_sync_needed
@@ -418,6 +424,11 @@ def _cmd_close_game(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
 
 
 def _cmd_run_onedragon(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
+    if args.show_terminal is None:
+        # 兼容未显式写参数的历史 launchd plist：非交互后台启动时默认开启默认终端日志窗
+        show_terminal = not sys.stderr.isatty()
+    else:
+        show_terminal = bool(args.show_terminal)
     options = HeadlessRunOptions(
         instance=args.instance or "",
         close_game=bool(args.close_game),
@@ -429,8 +440,63 @@ def _cmd_run_onedragon(args: argparse.Namespace, cfg: MacBridgeConfig) -> int:
         keep_awake=not bool(args.no_keep_awake),
         auto_update=not bool(args.no_auto_update),
         init_timeout=int(args.init_timeout),
+        show_terminal=show_terminal,
+        terminal_background=not bool(args.foreground_terminal),
+        heartbeat_seconds=float(args.heartbeat),
     )
     return run_onedragon_headless(options, cfg=cfg)
+
+
+def _cmd_stop(args: argparse.Namespace, _cfg: MacBridgeConfig) -> int:
+    res = stop_active_headless_run(
+        force=bool(args.force),
+        timeout=float(args.timeout),
+    )
+    print(res.message)
+    if not res.was_running:
+        return 0
+    return 0 if res.stopped else 1
+
+
+def _cmd_logs(args: argparse.Namespace, _cfg: MacBridgeConfig) -> int:
+    active = inspect_active_headless_run()
+    log_path = active.log_path if active.log_path.is_file() else get_latest_log_path()
+
+    if args.terminal:
+        opened = launch_terminal_log_viewer(
+            target_pid=active.pid if active.running else None,
+            background=bool(args.background),
+            log_path=log_path,
+        )
+        if opened is None:
+            print("未能打开默认终端日志窗口。", file=sys.stderr)
+            return 1
+        print(f"已通过系统默认终端打开实时日志: {opened}")
+        return 0
+
+    if not log_path.is_file():
+        print(f"尚未生成无头运行日志: {log_path}")
+        return 0
+
+    lines_count = max(1, int(args.lines))
+    content_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    for line in content_lines[-lines_count:]:
+        print(line)
+
+    if not args.follow:
+        return 0
+
+    try:
+        with log_path.open("r", encoding="utf-8", errors="replace") as fp:
+            fp.seek(0, os.SEEK_END)
+            while True:
+                chunk = fp.readline()
+                if chunk:
+                    print(chunk, end="", flush=True)
+                else:
+                    time.sleep(0.25)
+    except KeyboardInterrupt:
+        return 0
 
 
 def _cmd_schedule(args: argparse.Namespace, _cfg: MacBridgeConfig) -> int:
@@ -447,6 +513,7 @@ def _cmd_schedule(args: argparse.Namespace, _cfg: MacBridgeConfig) -> int:
                 hibernate=bool(args.hibernate),
                 shutdown=args.shutdown,
                 address=args.address or "",
+                show_terminal=bool(args.show_terminal),
             ).normalized()
             if args.dry_run:
                 plist_data = build_launchd_plist(spec)
@@ -460,15 +527,23 @@ def _cmd_schedule(args: argparse.Namespace, _cfg: MacBridgeConfig) -> int:
 
         if action == "status":
             st = get_launch_agent_status()
+            active = inspect_active_headless_run()
             if not st.installed:
                 print(f"未启用定时任务（未找到 {st.plist_path}）")
+                if active.running:
+                    print(f"当前后台任务: 运行中 (PID={active.pid}, 状态={active.status}, 日志={active.log_path})")
                 return 0
             summary = format_schedule_summary(st.spec) if st.spec is not None else "配置解析失败"
             print(f"计划时间: {summary}")
             print(f"配置文件: {st.plist_path}")
             print(f"launchd 状态: loaded={st.loaded}, state={st.state or 'N/A'}, runs={st.runs}, last_exit={st.last_exit_code}")
+            if active.running:
+                print(f"当前后台任务: 运行中 (PID={active.pid}, 状态={active.status}, 启动={active.started_at or 'N/A'})")
+            else:
+                print(f"当前后台任务: 空闲（最近状态={active.status}）")
             if st.program_arguments:
                 print(f"启动命令: {' '.join(st.program_arguments)}")
+            print(f"实时日志: {get_latest_log_path()}")
             if st.stdout_log:
                 print(f"标准日志: {st.stdout_log}")
             if st.stderr_log:
@@ -717,6 +792,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_od.add_argument("--no-keep-awake", action="store_true", help="运行期间不启用 caffeinate 防睡眠")
     p_od.add_argument("--no-auto-update", action="store_true", help="本次启动跳过上游代码自动更新")
     p_od.add_argument("--init-timeout", type=int, default=60, help="等待上下文初始化超时秒数（默认 60）")
+    p_od.add_argument(
+        "--show-terminal",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="通过系统默认终端（如 iTerm2/Terminal）打开实时日志与控制窗口（后台运行默认开启）",
+    )
+    p_od.add_argument(
+        "--foreground-terminal",
+        action="store_true",
+        help="弹出终端日志窗口时切到前台（默认后台打开，不抢占焦点）",
+    )
+    p_od.add_argument(
+        "--heartbeat",
+        type=float,
+        default=25.0,
+        help="无日志静默期自动输出心跳摘要的间隔秒数（默认 25）",
+    )
+
+    p_stop = sub.add_parser("stop", help="优雅停止正在后台运行的无头一条龙任务（自动松开按键，不关游戏/不睡眠）")
+    p_stop.add_argument("-f", "--force", action="store_true", help="直接发送 SIGKILL 强制结束")
+    p_stop.add_argument("--timeout", type=float, default=15.0, help="等待优雅退出超时秒数（默认 15）")
+
+    p_logs = sub.add_parser("logs", help="查看最近一次无头一条龙实时日志或通过默认终端打开监控窗口")
+    p_logs.add_argument("-n", "--lines", type=int, default=80, help="显示最近日志行数（默认 80）")
+    p_logs.add_argument("-f", "--follow", action="store_true", help="在当前终端持续跟踪实时日志")
+    p_logs.add_argument("--terminal", action="store_true", help="用系统默认终端（如 iTerm2）打开实时日志与按键控制窗口")
+    p_logs.add_argument("--background", action="store_true", help="配合 --terminal 使用，后台打开不抢焦点")
 
     p_sched = sub.add_parser("schedule", help="管理 macOS launchd 每日定时执行任务")
     sched_sub = p_sched.add_subparsers(dest="schedule_action", required=True)
@@ -739,6 +841,12 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="运行结束后关闭游戏（默认开启，可用 --no-close-game 关闭）",
+    )
+    p_sched_set.add_argument(
+        "--show-terminal",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="定时运行时后台打开系统默认终端查看实时日志（默认开启，可用 --no-show-terminal 关闭）",
     )
     sched_power = p_sched_set.add_mutually_exclusive_group()
     sched_power.add_argument("--sleep", action="store_true", help="运行结束后让 Mac 睡眠")
@@ -804,6 +912,8 @@ def main(argv: list[str] | None = None) -> int:
         "probe-audio": _cmd_probe_audio,
         "poc-capture": _cmd_poc_capture,
         "run-onedragon": _cmd_run_onedragon,
+        "stop": _cmd_stop,
+        "logs": _cmd_logs,
         "schedule": _cmd_schedule,
         "launch": _cmd_launch,
     }

@@ -101,6 +101,13 @@ uv run zzz-mac schedule set --time 05:00 --time 20:00 --weekday 周一,周三,�
 uv run zzz-mac schedule status
 uv run zzz-mac schedule run-now
 uv run zzz-mac schedule remove
+
+# 定时运行时默认会后台打开系统默认终端（如 iTerm2/Terminal，不抢焦点）查看实时日志；
+# 终端内支持按 s/Ctrl+C 优雅停止（不关游戏/不睡眠）、按 p 暂停/继续、按 k 强制结束；
+# 如需纯静默运行可加 `--no-show-terminal`。也可随时手动查看日志或停止后台任务：
+uv run zzz-mac logs --terminal
+uv run zzz-mac logs -f
+uv run zzz-mac stop
 ```
 
 > 提示：若 Mac 在计划时间处于睡眠状态，macOS `launchd` 会在唤醒后自动补跑；如需让 Mac 每天按时自动唤醒（接通电源时），可执行一次 `sudo pmset repeat wakeorpoweron MTWRFSU 04:58:00`。

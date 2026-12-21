@@ -99,6 +99,7 @@ class ScheduleSpec:
     hibernate: bool = False
     shutdown: int | None = None
     address: str = ""
+    show_terminal: bool = True
     label: str = LAUNCH_AGENT_LABEL
 
     def normalized(self) -> ScheduleSpec:
@@ -111,6 +112,7 @@ class ScheduleSpec:
             hibernate=bool(self.hibernate),
             shutdown=self.shutdown,
             address=self.address.strip(),
+            show_terminal=bool(self.show_terminal),
             label=self.label.strip() or LAUNCH_AGENT_LABEL,
         )
 
@@ -203,6 +205,7 @@ def format_schedule_summary(spec: ScheduleSpec) -> str:
         flags.append("结束后休眠")
     elif norm.shutdown is not None:
         flags.append(f"结束后 {norm.shutdown}s 关机")
+    flags.append("终端日志" if norm.show_terminal else "静默后台")
     suffix = f"（{'，'.join(flags)}）" if flags else ""
     return f"{day_text} {time_text}{suffix}"
 
@@ -221,6 +224,7 @@ def _build_run_args(spec: ScheduleSpec) -> list[str]:
         args.extend(["--shutdown", str(spec.shutdown)])
     if spec.address:
         args.extend(["--address", spec.address])
+    args.append("--show-terminal" if spec.show_terminal else "--no-show-terminal")
     return args
 
 
@@ -309,6 +313,7 @@ def parse_launchd_plist(data: dict[str, Any]) -> ScheduleSpec:
     hibernate = False
     shutdown: int | None = None
     address = ""
+    show_terminal = True
 
     idx = 0
     while idx < len(prog_args):
@@ -333,6 +338,10 @@ def parse_launchd_plist(data: dict[str, Any]) -> ScheduleSpec:
             address = prog_args[idx + 1]
             idx += 2
             continue
+        elif tok == "--show-terminal":
+            show_terminal = True
+        elif tok == "--no-show-terminal":
+            show_terminal = False
         idx += 1
 
     return ScheduleSpec(
@@ -344,6 +353,7 @@ def parse_launchd_plist(data: dict[str, Any]) -> ScheduleSpec:
         hibernate=hibernate,
         shutdown=shutdown,
         address=address,
+        show_terminal=show_terminal,
         label=label,
     )
 

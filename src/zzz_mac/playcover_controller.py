@@ -82,8 +82,17 @@ def create_playcover_controller_class():
             self.mouse_flash_duration: float = 0.0
             self._game_input_mode: str = "keyboard"
             self.is_moving: bool = False
+            self._screenshot_count: int = 0
+            self._input_action_count: int = 0
 
             self._apply_input_mode()
+
+        def get_activity_snapshot(self) -> dict[str, int]:
+            """返回控制器累计截屏与输入次数（供无头静默期心跳诊断使用）。"""
+            return {
+                "screenshots": self._screenshot_count,
+                "inputs": self._input_action_count,
+            }
 
         def _selected_profile(self) -> str:
             cfg_type = getattr(self.game_config, "background_gamepad_type", None)
@@ -269,15 +278,19 @@ def create_playcover_controller_class():
             if (w, h) != (self.standard_width, self.standard_height):
                 interp = cv2.INTER_AREA if w > self.standard_width else cv2.INTER_LINEAR
                 img = cv2.resize(img, (self.standard_width, self.standard_height), interpolation=interp)
+            self._screenshot_count += 1
             return img
 
         def btn_tap(self, key: str) -> None:
+            self._input_action_count += 1
             self.btn_controller.tap(key)
 
         def btn_press(self, key: str, press_time: float | None = None) -> None:
+            self._input_action_count += 1
             self.btn_controller.press(key, press_time)
 
         def btn_release(self, key: str) -> None:
+            self._input_action_count += 1
             self.btn_controller.release(key)
 
         def _ensure_gamepad_mode(self) -> None:
@@ -297,6 +310,7 @@ def create_playcover_controller_class():
             pc_alt: bool = False,
             gamepad_key: str | None = None,
         ) -> bool:
+            self._input_action_count += 1
             # 1. 混用模式下优先使用手柄快捷键（如打开菜单/地图/快捷手册）
             if self.mac_config.input_mode == "hybrid" and gamepad_key and self.bridge.connected:
                 raw_keys = self.gamepad_action_keys.get(gamepad_key, [])
@@ -362,6 +376,7 @@ def create_playcover_controller_class():
             *,
             timing: DragTiming | None = None,
         ) -> None:
+            self._input_action_count += 1
             if start is None:
                 start = self.center_point
 
@@ -419,6 +434,7 @@ def create_playcover_controller_class():
         def scroll(self, down: int, pos: Point | None = None) -> None:
             if down == 0:
                 return
+            self._input_action_count += 1
             if self._ensure_desktop_ready():
                 nx: float | None = None
                 ny: float | None = None
@@ -445,6 +461,7 @@ def create_playcover_controller_class():
         def move_mouse_relative(self, dx: float, dy: float) -> None:
             if dx == 0 and dy == 0:
                 return
+            self._input_action_count += 1
             if self.mac_config.input_mode == "hybrid" and self.background_mode:
                 self._gamepad_turn(dx, dy)
                 return
@@ -461,6 +478,7 @@ def create_playcover_controller_class():
             self._gamepad_turn(dx, dy)
 
         def mouse_move(self, game_pos: Point) -> None:
+            self._input_action_count += 1
             if self._ensure_desktop_ready():
                 norm = self.game_win.get_normalized_pos(game_pos)
                 if norm is not None:
@@ -469,6 +487,7 @@ def create_playcover_controller_class():
             return None
 
         def input_str(self, to_input: str, interval: float = 0.1) -> None:
+            self._input_action_count += 1
             self.keyboard_controller.type(to_input, interval=interval)
 
         def close_game(self, timeout: float = 15.0) -> None:

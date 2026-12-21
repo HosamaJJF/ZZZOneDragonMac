@@ -7,6 +7,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from zzz_mac.headless_monitor import (
+    ActiveHeadlessRun,
+    StopHeadlessResult,
+    inspect_active_headless_run,
+    launch_terminal_log_viewer,
+    stop_active_headless_run,
+)
 from zzz_mac.paths import get_logs_dir
 from zzz_mac.scheduler import (
     ScheduleSpec,
@@ -42,10 +49,13 @@ class ScheduleBackend:
     kickstart: Callable[..., None] = kickstart_launch_agent
     logs_dir: Callable[[], Path] = get_logs_dir
     open_dir: Callable[[Path], Any] | None = None
+    inspect_active: Callable[..., ActiveHeadlessRun] = inspect_active_headless_run
+    stop_active: Callable[..., StopHeadlessResult] = stop_active_headless_run
+    open_terminal_log: Callable[..., Path | None] = launch_terminal_log_viewer
 
 
 def default_schedule_spec() -> ScheduleSpec:
-    return ScheduleSpec(times=["05:00"], close_game=True)
+    return ScheduleSpec(times=["05:00"], close_game=True, show_terminal=True)
 
 
 def normalize_instance_input(raw: str) -> str:
@@ -103,20 +113,29 @@ def format_weekday_hint(selected: list[int]) -> str:
     return "每" + "、".join(names)
 
 
-def format_launchd_status_line(status: ScheduleStatus) -> str:
-    """生成弹窗顶部展示的 launchd 实时状态摘要。"""
+def format_launchd_status_line(
+    status: ScheduleStatus,
+    active_run: ActiveHeadlessRun | None = None,
+) -> str:
+    """生成弹窗顶部展示的 launchd 与后台运行实时状态摘要。"""
     if not status.installed:
-        return "当前状态：未启用"
-    if not status.loaded:
-        return "当前状态：已写入配置，但尚未加载到 launchd（点击「保存并启用」重新注册）"
-    parts: list[str] = ["launchd 已加载"]
-    if status.state:
-        parts.append(f"状态 {status.state}")
-    if status.runs is not None:
-        parts.append(f"已运行 {status.runs} 次")
-    if status.last_exit_code is not None:
-        parts.append(f"上次退出码 {status.last_exit_code}")
-    return f"当前状态：已启用（{'，'.join(parts)}）"
+        base = "当前状态：未启用"
+    elif not status.loaded:
+        base = "当前状态：已写入配置，但尚未加载到 launchd（点击「保存并启用」重新注册）"
+    else:
+        parts: list[str] = ["launchd 已加载"]
+        if status.state:
+            parts.append(f"状态 {status.state}")
+        if status.runs is not None:
+            parts.append(f"已运行 {status.runs} 次")
+        if status.last_exit_code is not None:
+            parts.append(f"上次退出码 {status.last_exit_code}")
+        base = f"当前状态：已启用（{'，'.join(parts)}）"
+
+    if active_run is not None and active_run.running and active_run.pid:
+        run_label = "后台暂停中" if active_run.status == "paused" else "后台运行中"
+        return f"{base} ｜ {run_label}（PID {active_run.pid}）"
+    return base
 
 
 def format_available_instances_hint(ctx: Any) -> str:
@@ -213,6 +232,7 @@ def create_schedule_setting_dialog(
             self._ops = ops
             self._ctx = ctx
             self._status = self._ops.get_status(query_launchctl=True)
+            self._active_run = self._safe_inspect_active()
             base_spec = (
                 self._status.spec
                 or initial_spec
@@ -237,7 +257,9 @@ def create_schedule_setting_dialog(
             self.title_label = SubtitleLabel("定时每日运行设置（macOS）", self)
             self.viewLayout.addWidget(self.title_label)
 
-            self.status_label = _make_hint(format_launchd_status_line(self._status))
+            self.status_label = _make_hint(
+                format_launchd_status_line(self._status, self._active_run)
+            )
             self.viewLayout.addWidget(self.status_label)
 
             # ① 执行时间
@@ -316,12 +338,20 @@ def create_schedule_setting_dialog(
             self.instance_hint = _make_hint(format_available_instances_hint(self._ctx))
             self.viewLayout.addWidget(self.instance_hint)
 
-            # ④ 结束后操作
-            after_title = StrongBodyLabel("定时结束后操作", self)
+            # ④ 运行监控与结束后操作
+            after_title = StrongBodyLabel("运行日志与结束后操作", self)
             after_title.setContentsMargins(0, 4, 0, 0)
             self.viewLayout.addWidget(after_title)
+
+            self.show_terminal_cb = CheckBox(
+                "运行时后台打开默认终端查看日志（不抢焦点，支持按键暂停/停止）",
+                self,
+            )
+            self.show_terminal_cb.setChecked(base_spec.show_terminal)
+            self.viewLayout.addWidget(self.show_terminal_cb)
+
             after_row = QHBoxLayout()
-            after_row.setContentsMargins(0, 0, 0, 0)
+            after_row.setContentsMargins(0, 2, 0, 0)
             after_row.setSpacing(20)
             self.close_game_cb = CheckBox("结束后关闭游戏", self)
             self.close_game_cb.setChecked(base_spec.close_game)
@@ -337,19 +367,34 @@ def create_schedule_setting_dialog(
             action_row.setContentsMargins(0, 6, 0, 0)
             action_row.setSpacing(8)
             self.run_now_btn = PushButton(icon=FluentIcon.PLAY, text="保存并立即试跑", parent=self)
+            self.watch_log_btn = PushButton(icon=FluentIcon.COMMAND_PROMPT, text="打开实时日志", parent=self)
+            self.stop_run_btn = PushButton(icon=FluentIcon.PAUSE, text="停止当前任务", parent=self)
+            self.stop_run_btn.setEnabled(bool(self._active_run and self._active_run.running))
+
+            self.run_now_btn.clicked.connect(self._on_run_now_clicked)
+            self.watch_log_btn.clicked.connect(self._on_watch_log_clicked)
+            self.stop_run_btn.clicked.connect(self._on_stop_run_clicked)
+
+            action_row.addWidget(self.run_now_btn)
+            action_row.addWidget(self.watch_log_btn)
+            action_row.addWidget(self.stop_run_btn)
+            action_row.addStretch(1)
+            self.viewLayout.addLayout(action_row)
+
+            manage_row = QHBoxLayout()
+            manage_row.setContentsMargins(0, 2, 0, 0)
+            manage_row.setSpacing(8)
             self.open_log_btn = PushButton(icon=FluentIcon.FOLDER, text="打开日志目录", parent=self)
             self.disable_btn = PushButton(icon=FluentIcon.CLOSE, text="停用定时任务", parent=self)
             self.disable_btn.setEnabled(self._status.installed)
 
-            self.run_now_btn.clicked.connect(self._on_run_now_clicked)
             self.open_log_btn.clicked.connect(self._on_open_log_clicked)
             self.disable_btn.clicked.connect(self._on_disable_clicked)
 
-            action_row.addWidget(self.run_now_btn)
-            action_row.addWidget(self.open_log_btn)
-            action_row.addWidget(self.disable_btn)
-            action_row.addStretch(1)
-            self.viewLayout.addLayout(action_row)
+            manage_row.addWidget(self.open_log_btn)
+            manage_row.addWidget(self.disable_btn)
+            manage_row.addStretch(1)
+            self.viewLayout.addLayout(manage_row)
 
             wake_tip = _make_hint(
                 "提示：Mac 锁屏睡眠时会在唤醒后自动补跑；如需接通电源时按时自动唤醒，可在终端执行 "
@@ -411,6 +456,21 @@ def create_schedule_setting_dialog(
         def _refresh_weekday_hint(self, *_args: Any) -> None:
             self.weekday_hint_label.setText(format_weekday_hint(self._selected_weekdays()))
 
+        def _safe_inspect_active(self) -> ActiveHeadlessRun | None:
+            try:
+                return self._ops.inspect_active()
+            except Exception:
+                return None
+
+        def _refresh_status_banner(self) -> None:
+            self._status = self._ops.get_status(query_launchctl=True)
+            self._active_run = self._safe_inspect_active()
+            self.status_label.setText(
+                format_launchd_status_line(self._status, self._active_run)
+            )
+            self.disable_btn.setEnabled(self._status.installed)
+            self.stop_run_btn.setEnabled(bool(self._active_run and self._active_run.running))
+
         def collect_spec(self) -> ScheduleSpec:
             times = [row.time_str() for row in self._time_rows]
             weekdays = weekdays_from_selection(self._selected_weekdays())
@@ -425,6 +485,7 @@ def create_schedule_setting_dialog(
                 hibernate=False if sleep_enabled else self._base_spec.hibernate,
                 shutdown=None if sleep_enabled else self._base_spec.shutdown,
                 address=self._base_spec.address,
+                show_terminal=bool(self.show_terminal_cb.isChecked()),
                 label=self._base_spec.label,
             ).normalized()
 
@@ -443,9 +504,7 @@ def create_schedule_setting_dialog(
             self.saved_spec = spec
             self._base_spec = spec
             self.schedule_changed = True
-            self._status = self._ops.get_status(query_launchctl=True)
-            self.status_label.setText(format_launchd_status_line(self._status))
-            self.disable_btn.setEnabled(True)
+            self._refresh_status_banner()
             return spec
 
         def validate(self) -> bool:
@@ -457,15 +516,77 @@ def create_schedule_setting_dialog(
                 return
             try:
                 self._ops.kickstart()
+                detail = (
+                    "已自动在后台打开默认终端实时日志（不抢焦点）"
+                    if spec.show_terminal
+                    else f"日志位置：{self._ops.logs_dir()}"
+                )
                 InfoBar.success(
                     title="已触发后台试跑",
-                    content=f"日志位置：{self._ops.logs_dir()}",
+                    content=detail,
                     parent=self,
                     duration=4000,
                 )
             except Exception as exc:
                 InfoBar.error(
                     title="触发试跑失败",
+                    content=str(exc),
+                    parent=self,
+                    duration=5000,
+                )
+
+        def _on_watch_log_clicked(self) -> None:
+            active = self._safe_inspect_active()
+            try:
+                opened = self._ops.open_terminal_log(
+                    target_pid=active.pid if active and active.running else None,
+                    background=False,
+                    logs_dir=self._ops.logs_dir(),
+                )
+                if opened is None:
+                    raise RuntimeError("未能打开默认终端窗口")
+                InfoBar.success(
+                    title="已打开实时日志终端",
+                    content="支持按 s / Ctrl+C 优雅停止、按 p 暂停/继续",
+                    parent=self,
+                    duration=3500,
+                )
+            except Exception as exc:
+                InfoBar.error(
+                    title="打开实时日志失败",
+                    content=str(exc),
+                    parent=self,
+                    duration=4000,
+                )
+
+        def _on_stop_run_clicked(self) -> None:
+            try:
+                res = self._ops.stop_active(force=False, timeout=5.0)
+                self._refresh_status_banner()
+                if not res.was_running:
+                    InfoBar.info(
+                        title="无运行中的任务",
+                        content=res.message,
+                        parent=self,
+                        duration=3000,
+                    )
+                elif res.stopped:
+                    InfoBar.success(
+                        title="已停止后台一条龙",
+                        content=res.message,
+                        parent=self,
+                        duration=4000,
+                    )
+                else:
+                    InfoBar.warning(
+                        title="已发送停止信号",
+                        content=res.message,
+                        parent=self,
+                        duration=5000,
+                    )
+            except Exception as exc:
+                InfoBar.error(
+                    title="停止任务失败",
                     content=str(exc),
                     parent=self,
                     duration=5000,
@@ -488,9 +609,7 @@ def create_schedule_setting_dialog(
             try:
                 self._ops.remove()
                 self.schedule_changed = True
-                self._status = self._ops.get_status(query_launchctl=True)
-                self.status_label.setText(format_launchd_status_line(self._status))
-                self.disable_btn.setEnabled(False)
+                self._refresh_status_banner()
                 InfoBar.info(
                     title="已停用定时任务",
                     content="已从 macOS launchd 移除定时调度",

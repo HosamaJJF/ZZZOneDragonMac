@@ -152,9 +152,22 @@ def test_launchd_plist_roundtrip_and_file_lifecycle(tmp_path: Path) -> None:
     assert parsed.close_game is True
     assert parsed.sleep is True
     assert parsed.address == "127.0.0.1:1719"
+    assert parsed.show_terminal is True
+    assert "--show-terminal" in plist_data["ProgramArguments"]
 
-    # 单时间应生成 dict 而非 list
-    single_plist = build_launchd_plist(ScheduleSpec(times=["05:00"], close_game=True))
+    # 关闭终端弹窗时应写入 --no-show-terminal 并可往返解析
+    silent_plist = build_launchd_plist(
+        ScheduleSpec(times=["05:00"], close_game=True, show_terminal=False)
+    )
+    assert "--no-show-terminal" in silent_plist["ProgramArguments"]
+    assert parse_launchd_plist(silent_plist).show_terminal is False
+
+    # 兼容未携带 --show-terminal 参数的历史 plist：默认开启终端日志
+    legacy_plist = dict(single_plist := build_launchd_plist(ScheduleSpec(times=["05:00"], close_game=True)))
+    legacy_plist["ProgramArguments"] = [
+        arg for arg in legacy_plist["ProgramArguments"] if arg not in ("--show-terminal", "--no-show-terminal")
+    ]
+    assert parse_launchd_plist(legacy_plist).show_terminal is True
     assert single_plist["StartCalendarInterval"] == {"Hour": 5, "Minute": 0}
 
     # 写入/读取/删除（不触碰真实 launchctl）
@@ -237,4 +250,19 @@ def test_cli_normalize_and_schedule_dry_run(capsys: pytest.CaptureFixture[str]) 
     assert out["Label"] == paths.LAUNCH_AGENT_LABEL
     assert "--close-game" in out["ProgramArguments"]
     assert "--sleep" in out["ProgramArguments"]
+    assert "--show-terminal" in out["ProgramArguments"]
     assert len(out["StartCalendarInterval"]) == 4
+
+    rc_silent = cli.main(
+        [
+            "schedule",
+            "set",
+            "--time",
+            "05:00",
+            "--no-show-terminal",
+            "--dry-run",
+        ]
+    )
+    assert rc_silent == 0
+    out_silent = json.loads(capsys.readouterr().out)
+    assert "--no-show-terminal" in out_silent["ProgramArguments"]

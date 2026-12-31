@@ -20,6 +20,7 @@ if not getattr(sys, "frozen", False):
     import collections.abc  # noqa: F401
     import concurrent.futures  # noqa: F401
     import contextlib  # noqa: F401
+    import contextvars  # noqa: F401
     import copy  # noqa: F401
     import csv  # noqa: F401
     import ctypes  # noqa: F401

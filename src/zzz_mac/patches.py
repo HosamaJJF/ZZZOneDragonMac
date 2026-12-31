@@ -826,6 +826,33 @@ def _patch_gui_interfaces(mac_config: MacBridgeConfig) -> None:
         ResourceManagementInterface.get_content_widget = mac_rm_get_content
 
 
+def _patch_fault_interface() -> None:
+    """优化上游故障反馈卡片的「打开文件位置」行为：macOS 下用 Finder 直接高亮选中归档文件。"""
+    try:
+        from one_dragon.utils.i18_utils import gt
+        from PySide6.QtCore import QProcess, QUrl
+        from PySide6.QtGui import QDesktopServices
+        from qfluentwidgets import InfoBar
+        from zzz_od.gui.view.fault.fault_interface import FaultCard
+    except Exception:
+        return
+
+    if getattr(FaultCard._open_archive_dir, "__zzz_mac_patched__", False):
+        return
+
+    def mac_open_archive_dir(self) -> None:
+        archive = Path(self._view.archive_path).absolute()
+        if not archive.is_file():
+            InfoBar.warning(gt("未找到文件"), gt("文件可能已被移动或删除"), parent=self.window())
+            return
+        started, _ = QProcess.startDetached("/usr/bin/open", ["-R", str(archive)])
+        if not started:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(archive.parent)))
+
+    mac_open_archive_dir.__zzz_mac_patched__ = True  # type: ignore[attr-defined]
+    FaultCard._open_archive_dir = mac_open_archive_dir  # type: ignore[method-assign]
+
+
 def _patch_qfluentwidgets_style_lifetime() -> None:
     """修复 pyside6-fluent-widgets 菜单临时 QStyle 悬空指针崩溃（PySide6 6.11 + macOS SIGSEGV）。
 
@@ -967,6 +994,7 @@ def apply_runtime_patches(
         _patch_qfluentwidgets_style_lifetime()
         _patch_frameless_offscreen_guard()
         _patch_gui_interfaces(cfg)
+        _patch_fault_interface()
 
     _PATCHED = True
     _ACTIVE_CONFIG = cfg

@@ -238,6 +238,32 @@ def test_log_mirror_rotates_tees_streams_and_tracks_operation(tmp_path: Path) ->
             )
             assert mirror.last_operation_summary == "实战模拟室 赏金专项 / 开始自动战斗 (成功)"
 
+            # 上游 PR #3255 新版 INFO 节点日志格式（开始等待 / 仍在等待 / 等待结束 / 完成）
+            preexisting_logger.info(
+                "指令[ 实战模拟室 赏金专项 ] 节点 加载界面 开始等待 原因=等待加载画面 1"
+            )
+            assert mirror.last_operation_summary == "实战模拟室 赏金专项 / 加载界面 (等待: 等待加载画面 1)"
+
+            preexisting_logger.info(
+                "指令[ 实战模拟室 赏金专项 ] 节点 加载界面 仍在等待 原因=等待加载画面 1 已等待 120 轮 耗时=60.1s"
+            )
+            assert mirror.last_operation_summary == "实战模拟室 赏金专项 / 加载界面 (等待: 等待加载画面 1)"
+
+            preexisting_logger.info(
+                "指令[ 实战模拟室 赏金专项 ] 节点 加载界面 等待结束 共 125 轮 耗时=62.3s 最后原因=等待加载画面 1"
+            )
+            assert mirror.last_operation_summary == "实战模拟室 赏金专项 / 加载界面 (等待加载画面 1)"
+
+            preexisting_logger.info(
+                "指令[ 实战模拟室 赏金专项 ] 节点 开始自动战斗 完成 原始结果=SUCCESS 最终结果=SUCCESS 原因=战斗结束 去向=结束 耗时=12.3s"
+            )
+            assert mirror.last_operation_summary == "实战模拟室 赏金专项 / 开始自动战斗 (战斗结束)"
+
+            preexisting_logger.info(
+                "指令[ 实战模拟室 赏金专项 ] 节点 结算 完成 原始结果=RETRY 最终结果=FAIL（重试耗尽） 原因=none 去向=结束 耗时=30.0s"
+            )
+            assert mirror.last_operation_summary == "实战模拟室 赏金专项 / 结算 (FAIL（重试耗尽）)"
+
         assert sys.stdout is orig_stdout
         assert sys.stderr is orig_stderr
         assert pre_handler.stream is orig_stderr
@@ -322,6 +348,35 @@ def test_runtime_monitor_heartbeat_and_signal_dispatch(tmp_path: Path) -> None:
     assert "最近节点=实战模拟室 赏金专项 / 开始自动战斗 (成功)" in text
     assert "截屏 25 次 / 输入 2 次" in text
     assert "收到停止信号，正在优雅停止一条龙" in text
+
+
+def test_runtime_monitor_passes_by_user_when_supported(tmp_path: Path) -> None:
+    latest = tmp_path / "onedragon.latest.log"
+
+    class _ModernRunCtx:
+        def __init__(self) -> None:
+            self.by_user_values: list[bool] = []
+
+        def stop_running(self, *, by_user: bool = False) -> None:
+            self.by_user_values.append(by_user)
+
+    modern_run_ctx = _ModernRunCtx()
+    fake_ctx = SimpleNamespace(run_context=modern_run_ctx, controller=None)
+
+    with (
+        HeadlessLogMirror(latest) as mirror,
+        HeadlessRuntimeMonitor(
+            mirror=mirror,
+            silence_threshold=10.0,
+            poll_interval=0.05,
+            install_signals=False,
+        ) as monitor,
+    ):
+        monitor.attach_context(fake_ctx)
+        monitor.request_stop()
+        time.sleep(0.15)
+
+    assert modern_run_ctx.by_user_values == [True]
 
 
 def test_inspect_and_stop_active_headless_run(tmp_path: Path) -> None:

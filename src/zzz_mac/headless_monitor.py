@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import inspect
 import json
 import logging
 import os
@@ -32,6 +33,58 @@ ENV_NO_TERMINAL = "ZZZ_MAC_NO_TERMINAL"
 _OPERATION_NODE_RE = re.compile(
     r"指令\[\s*(?P<op>[^\]]+?)\s*\]\s*节点\s*(?P<node>.+?)\s*返回状态\s*(?P<status>.+?)\s*$"
 )
+_OPERATION_NODE_DONE_RE = re.compile(
+    r"指令\[\s*(?P<op>[^\]]+?)\s*\]\s*节点\s*(?P<node>.+?)\s*完成\s+"
+    r"原始结果=\S+\s+最终结果=(?P<result>\S+)\s+原因=(?P<status>.+?)\s+去向="
+)
+_OPERATION_NODE_WAIT_RE = re.compile(
+    r"指令\[\s*(?P<op>[^\]]+?)\s*\]\s*节点\s*(?P<node>.+?)\s*(?:开始等待|仍在等待)\s+"
+    r"原因=(?P<status>.+?)(?:\s+已等待\s+\d+\s*轮\s+耗时=\S+)?\s*$"
+)
+_OPERATION_NODE_WAIT_END_RE = re.compile(
+    r"指令\[\s*(?P<op>[^\]]+?)\s*\]\s*节点\s*(?P<node>.+?)\s*等待结束\s+"
+    r"共\s*\d+\s*轮\s+耗时=\S+\s+最后原因=(?P<status>.+?)\s*$"
+)
+
+
+def _parse_operation_summary(line: str) -> str | None:
+    """从上游 Operation 新/旧版日志行中提取最近执行的指令与节点摘要。"""
+    if "指令[" not in line:
+        return None
+
+    def _clean_node(raw: str) -> str:
+        node = raw.strip()
+        if "->" in node:
+            node = node.split("->")[-1].strip()
+        return node
+
+    if match := _OPERATION_NODE_RE.search(line):
+        op_name = match.group("op").strip()
+        node_part = _clean_node(match.group("node"))
+        status = match.group("status").strip()
+        return f"{op_name} / {node_part} ({status})"
+
+    if match := _OPERATION_NODE_DONE_RE.search(line):
+        op_name = match.group("op").strip()
+        node_part = _clean_node(match.group("node"))
+        status = match.group("status").strip()
+        result = match.group("result").strip()
+        label = status if status and status.lower() != "none" else result
+        return f"{op_name} / {node_part} ({label})"
+
+    if match := _OPERATION_NODE_WAIT_RE.search(line):
+        op_name = match.group("op").strip()
+        node_part = _clean_node(match.group("node"))
+        status = match.group("status").strip()
+        return f"{op_name} / {node_part} (等待: {status})"
+
+    if match := _OPERATION_NODE_WAIT_END_RE.search(line):
+        op_name = match.group("op").strip()
+        node_part = _clean_node(match.group("node"))
+        status = match.group("status").strip()
+        return f"{op_name} / {node_part} ({status})"
+
+    return None
 
 
 def get_latest_log_path(logs_dir: Path | None = None) -> Path:
@@ -446,17 +499,9 @@ class HeadlessLogMirror:
             self._line_buf = ""
 
         for raw_line in parts:
-            line = raw_line.strip()
-            if "指令[" not in line:
-                continue
-            match = _OPERATION_NODE_RE.search(line)
-            if match:
-                op_name = match.group("op").strip()
-                node_part = match.group("node").strip()
-                if "->" in node_part:
-                    node_part = node_part.split("->")[-1].strip()
-                status = match.group("status").strip()
-                self._last_operation_summary = f"{op_name} / {node_part} ({status})"
+            summary = _parse_operation_summary(raw_line.strip())
+            if summary:
+                self._last_operation_summary = summary
 
     def flush_file(self) -> None:
         with self._lock:
@@ -947,6 +992,22 @@ class HeadlessRuntimeMonitor:
             with contextlib.suppress(Exception):
                 self._state_updater(status)
 
+    @staticmethod
+    def _call_stop_running(run_ctx: Any) -> None:
+        stop_fn = getattr(run_ctx, "stop_running", None)
+        if not callable(stop_fn):
+            return
+        try:
+            sig = inspect.signature(stop_fn)
+            if "by_user" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                stop_fn(by_user=True)
+                return
+        except (TypeError, ValueError):
+            pass
+        stop_fn()
+
     def _handle_pending_signals(self) -> None:
         with self._lock:
             ctx = self._ctx
@@ -971,7 +1032,7 @@ class HeadlessRuntimeMonitor:
             with contextlib.suppress(Exception):
                 run_ctx = getattr(ctx, "run_context", None)
                 if run_ctx is not None:
-                    run_ctx.stop_running()
+                    self._call_stop_running(run_ctx)
             return
 
         if pause_toggles > 0 and ctx is not None and stop_count == 0:

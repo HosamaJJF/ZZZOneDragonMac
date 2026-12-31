@@ -65,7 +65,7 @@ ignore = ["E501"]
 
 [tool.zzz-mac.upstream-sync]
 # 最近一次人工核对对齐的上游 ZenlessZoneZero-OneDragon 提交
-upstream_commit = "25ccbf25ed60d1dbd6a2a9f16ccbee0e1e920e9c"
+upstream_commit = "dad1f5479f619a6d6424bf535908fec67eff5b2a"
 # 纯 Windows 专属或上游 EXCLUDE_SRCPATHS 排除的可选服务依赖（若进入 module_manifest.py 会由导入检查报警）
 ignore_packages = [
     "pywin32",
@@ -130,6 +130,7 @@ watchlist = [
     "src/zzz_od/operation/enter_game/auto_hdr.py",
     "src/zzz_od/auto_battle/auto_battle_dodge_context.py",
     "src/zzz_od/gui/app.py",
+    "src/zzz_od/gui/view/fault/fault_interface.py",
     "src/zzz_od/gui/view/setting/setting_game_interface.py",
 ]
 

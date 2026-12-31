@@ -388,3 +388,75 @@ def test_operation_event_bus_cleanup_releases_completed_and_failed_ops(
     finally:
         ctx.run_context._run_state = ApplicationRunContextStateEnum.STOP
         ctx.after_app_shutdown()
+
+
+def test_fault_interface_patch_reveals_archive_in_finder_with_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    from PySide6.QtCore import QProcess, QUrl
+    from PySide6.QtGui import QDesktopServices
+
+    from zzz_mac import patches
+
+    class _FakeFaultCard:
+        def __init__(self, archive_path: str) -> None:
+            self._view = SimpleNamespace(archive_path=archive_path)
+
+        def window(self):
+            return None
+
+        def _open_archive_dir(self) -> None:
+            raise AssertionError("应已被 macOS Finder 补丁替换")
+
+    mod_i18 = types.ModuleType("one_dragon.utils.i18_utils")
+    mod_i18.gt = lambda text: text  # type: ignore[attr-defined]
+    mod_fault = types.ModuleType("zzz_od.gui.view.fault.fault_interface")
+    mod_fault.FaultCard = _FakeFaultCard  # type: ignore[attr-defined]
+
+    for name, mod in (
+        ("one_dragon", types.ModuleType("one_dragon")),
+        ("one_dragon.utils", types.ModuleType("one_dragon.utils")),
+        ("one_dragon.utils.i18_utils", mod_i18),
+        ("zzz_od", types.ModuleType("zzz_od")),
+        ("zzz_od.gui", types.ModuleType("zzz_od.gui")),
+        ("zzz_od.gui.view", types.ModuleType("zzz_od.gui.view")),
+        ("zzz_od.gui.view.fault", types.ModuleType("zzz_od.gui.view.fault")),
+        ("zzz_od.gui.view.fault.fault_interface", mod_fault),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    patches._patch_fault_interface()
+    assert getattr(_FakeFaultCard._open_archive_dir, "__zzz_mac_patched__", False) is True
+
+    archive = tmp_path / "fault.zip"
+    archive.write_bytes(b"zip")
+    card = _FakeFaultCard(str(archive))
+
+    detached_calls: list[tuple[str, list[str]]] = []
+    open_urls: list[QUrl] = []
+
+    monkeypatch.setattr(
+        QProcess,
+        "startDetached",
+        staticmethod(lambda prog, args: (detached_calls.append((prog, list(args))) or True, 123)),
+    )
+    monkeypatch.setattr(
+        QDesktopServices,
+        "openUrl",
+        staticmethod(lambda url: open_urls.append(url) or True),
+    )
+
+    card._open_archive_dir()
+    assert detached_calls == [("/usr/bin/open", ["-R", str(archive.absolute())])]
+    assert open_urls == []
+
+    # open -R 启动失败时回退到打开归档所在目录
+    monkeypatch.setattr(QProcess, "startDetached", staticmethod(lambda _prog, _args: (False, 0)))
+    card._open_archive_dir()
+    assert len(open_urls) == 1
+    assert open_urls[0].toLocalFile() == str(archive.parent.absolute())

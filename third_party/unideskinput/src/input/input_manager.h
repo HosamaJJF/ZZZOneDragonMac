@@ -55,6 +55,7 @@ class InputManager : public InputSourceListener {
   void InjectMouseButton(int button, bool pressed);
   void InjectMouseMoveDelta(float delta_x, float delta_y);
   void InjectMouseScroll(float delta_x, float delta_y);
+  void CenterMousePosition();
   void ReleaseAllInjected();
 
  private:

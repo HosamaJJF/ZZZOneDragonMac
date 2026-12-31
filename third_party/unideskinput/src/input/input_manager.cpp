@@ -409,6 +409,25 @@ void InputManager::InjectMouseScroll(float delta_x, float delta_y) {
   }
 }
 
+void InputManager::CenterMousePosition() {
+  if (il2cpp_ == nullptr) {
+    return;
+  }
+  const int render_width = il2cpp_->UnityEngine_Screen_GetWidth();
+  const int render_height = il2cpp_->UnityEngine_Screen_GetHeight();
+  if (render_width <= 0 || render_height <= 0) {
+    return;
+  }
+  const float cx = static_cast<float>(render_width) * 0.5f;
+  const float cy = static_cast<float>(render_height) * 0.5f;
+  has_physical_mouse_pos_ = false;
+  has_injected_mouse_pos_ = false;
+  for (const auto& handler : input_handlers_) {
+    handler->SetMousePosition(cx, cy);
+    handler->FlushMousePosition();
+  }
+}
+
 void InputManager::ReleaseAllInjected() {
   const std::vector<int> keys(injected_keys_.begin(), injected_keys_.end());
   injected_keys_.clear();

@@ -1,6 +1,7 @@
 #include "games/game.h"
 #include "games/game_registry.h"
 #include "il2cpp/il2cpp_runtime.h"
+#include "input/cursor.h"
 #include "input/handler/input_system_input_handler.h"
 #include "input/input_manager.h"
 
@@ -238,6 +239,26 @@ static void TestInputManagerReadyGateIntegration() {
   assert(mgr.EnsureInputSystemReady());
   assert(rt.mouse_add_calls == mouse_calls_after_ready);
   assert(rt.keyboard_add_calls == keyboard_calls_after_ready);
+
+  // 端到端验证：先点击底部 UI 坐标，再经由 Cursor.lockState 进入/退出 Locked，
+  // 后续注入鼠标左键（如战后残留普攻）入队给 Unity InputSystem 的坐标必须是渲染中心 (960, 540)。
+  Cursor::SetLockState(CursorLockMode::None);
+  mgr.SetFocusedForTest(false);
+  mgr.InjectMousePosition(1695.0f, 67.0f);
+  rt.queued_mouse_states.clear();
+
+  Cursor::SetLockState(CursorLockMode::Locked);
+  assert(!rt.queued_mouse_states.empty());
+  assert(Near(rt.queued_mouse_states.back().positon[0], 960.0f));
+  assert(Near(rt.queued_mouse_states.back().positon[1], 540.0f));
+
+  Cursor::SetLockState(CursorLockMode::None);
+  mgr.InjectMouseButton(0, true);
+  assert(!rt.queued_mouse_states.empty());
+  assert(Near(rt.queued_mouse_states.back().positon[0], 960.0f));
+  assert(Near(rt.queued_mouse_states.back().positon[1], 540.0f));
+  assert((rt.queued_mouse_states.back().buttons & 1u) != 0);
+  mgr.ReleaseAllInjected();
 }
 
 }  // namespace

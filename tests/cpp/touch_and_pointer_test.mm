@@ -465,6 +465,52 @@ static void TestTouchRoutingAndButtonDedup(MockIl2CppRuntime& il2cpp) {
   mgr.OnPointerPositionFromView(100.0f, 200.0f, false);
   assert(rec->positions.size() == 3);
   assert(Near(rec->positions.back().x, 100.0f) && Near(rec->positions.back().y, 200.0f));
+
+  // 4. Cursor.lockState 进出 Locked 状态时归中虚拟鼠标（还原 Windows/Unity 原生行为）。
+  Cursor::SetLockState(CursorLockMode::None);
+  // 模拟后台运行（窗口失焦 -> force_show_cursor_ == true）且上一次点击停留在底部按钮位置。
+  mgr.SetFocusedForTest(false);
+  mgr.InjectMousePosition(1370.0f, 51.0f);
+  rec->Reset();
+
+  // 进入战斗（None -> Locked）：即便窗口失焦，逻辑鼠标位置也必须归中到 (960, 540) 并 Flush，且不产生 delta。
+  Cursor::SetLockState(CursorLockMode::Locked);
+  assert(rec->positions.size() == 1);
+  assert(Near(rec->positions.back().x, 960.0f) && Near(rec->positions.back().y, 540.0f));
+  assert(rec->flush_count == 1);
+  assert(rec->deltas.empty());
+
+  // 战斗中重复调用 Locked -> Locked 必须幂等，不重复刷事件。
+  Cursor::SetLockState(CursorLockMode::Locked);
+  assert(rec->positions.size() == 1);
+  assert(rec->flush_count == 1);
+
+  // 战斗结束解锁光标（Locked -> None）：逻辑鼠标保持从渲染中心 (960, 540) 解锁。
+  Cursor::SetLockState(CursorLockMode::None);
+  assert(rec->positions.size() == 2);
+  assert(Near(rec->positions.back().x, 960.0f) && Near(rec->positions.back().y, 540.0f));
+  assert(rec->flush_count == 2);
+
+  // 普通 UI 状态间切换（None <-> Confined / None -> None）绝不重置鼠标位置。
+  rec->Reset();
+  mgr.InjectMousePosition(1695.0f, 67.0f);
+  assert(rec->positions.size() == 1);
+  Cursor::SetLockState(CursorLockMode::None);
+  Cursor::SetLockState(CursorLockMode::Confined);
+  Cursor::SetLockState(CursorLockMode::None);
+  assert(rec->positions.size() == 1);
+  assert(Near(rec->positions.back().x, 1695.0f) && Near(rec->positions.back().y, 67.0f));
+
+  // 归中后切回前台手操：物理鼠标即便在同一旧坐标也必须能够立即重新同步。
+  mgr.SetFocusedForTest(true);
+  rec->Reset();
+  mgr.OnPointerPositionFromView(300.0f, 400.0f, false);
+  assert(rec->positions.size() == 1);
+  Cursor::SetLockState(CursorLockMode::Locked);
+  Cursor::SetLockState(CursorLockMode::None);
+  assert(Near(rec->positions.back().x, 960.0f) && Near(rec->positions.back().y, 540.0f));
+  mgr.OnPointerPositionFromView(300.0f, 400.0f, false);
+  assert(Near(rec->positions.back().x, 300.0f) && Near(rec->positions.back().y, 400.0f));
 }
 
 static void TestMouseToTouchNativeMultitouchPassthrough() {

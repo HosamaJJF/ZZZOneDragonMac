@@ -10,6 +10,7 @@
 #import <objc/message.h>
 
 #include "il2cpp/il2cpp_runtime.h"
+#include "input/input_manager.h"
 #include "utils/assemble_utils.h"
 #include "utils/log.h"
 #include "utils/platform_utils.h"
@@ -262,7 +263,15 @@ CursorLockMode Cursor::GetLockState() {
 }
 
 void Cursor::SetLockState(CursorLockMode mode) {
+  const CursorLockMode prev_mode = lock_state_;
   lock_state_ = mode;
+  // 还原 Windows/Unity 原生 Cursor.lockState 语义：进出 Locked 状态时将虚拟鼠标
+  // 逻辑坐标归中到渲染窗口中心，避免解锁瞬间仍滞留在进场前点击的 UI 按钮位置。
+  const bool crossed_locked_boundary =
+      (prev_mode == CursorLockMode::Locked) != (mode == CursorLockMode::Locked);
+  if (crossed_locked_boundary) {
+    InputManager::GetInstance().CenterMousePosition();
+  }
   if (force_show_cursor_) {
     ApplyCursorLockState(CursorLockMode::None, false);
     return;
